@@ -101,6 +101,11 @@ deux particularités :
 - `message` est ce qui part quand le VPS n'envoie pas de texte : chaque jour à
   21 h 05, celui de ChatGPT (« fait prochaine sur le mcp carcajou »).
 
+- `modele` (2.15.0, facultatif, ChatGPT) : seul `gpt-6-2-thinking` est permis.
+  Une conversation neuve s'ouvre alors avec `?model=`. ChatGPT peut quand même
+  choisir un autre modèle : la réponse rend `modele_demande` (ce que la page a
+  envoyé) et `modele_vu` (ce qui a répondu), jamais le texte.
+
 `navigateur_garder_min` (120) borne le temps où la page reste ouverte pendant
 qu'un service travaille. Chaque phrase est notée dans
 `/data/navigateur_journal.jsonl`. Si une session expire, le VPS t'envoie un

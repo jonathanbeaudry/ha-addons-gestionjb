@@ -59,7 +59,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.14.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.15.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -704,6 +704,8 @@ SERVICES = {
         "pret": "",
         "saisie": "",
         "connexion": '[data-testid="login-button"]',
+        # 2.15.0 — les SEULS modèles qu'on peut demander (`modele`).
+        "modeles": ("gpt-6-2-thinking",),
     },
     "grok": {
         "hotes": ("grok.com", "www.grok.com"),
@@ -1042,6 +1044,112 @@ def adresse_conversation(service: str, conversation: str) -> tuple[str, str]:
 
 
 # --------------------------------------------------------------------------- #
+# 2.15.0 — DEMANDER UN MODÈLE, ET CONSTATER LEQUEL A RÉPONDU
+# --------------------------------------------------------------------------- #
+#
+# 2026-12-01 : les lots Carcajou tombaient sur gpt-6-2 (rapide) alors que le
+# compte demande gpt-6-2-thinking par défaut. `modele` (facultatif) ouvre la
+# conversation NEUVE avec `?model=<slug>`. ⚠️ Ça n'OBLIGE pas ChatGPT : il peut
+# router le message ailleurs. Donc on CONSTATE, et seulement si `modele` est donné :
+#   · modele_demande : le `model` que la page a mis dans sa requête d'envoi ;
+#   · modele_vu : le modèle du dernier message de l'assistant, lu dans la
+#     conversation que le site renvoie quand on recharge la page à la fin.
+# Seuls ces deux noms sont gardés, jamais le texte. Échec de lecture = absent.
+
+def adresse_avec_modele(url: str, modele: str) -> str:
+    """`url` + `?model=` — sauf sur une conversation existante (/c/…), dont
+    l'adresse reste intacte."""
+    p = urllib.parse.urlparse(url)
+    if not modele or "/c/" in p.path:
+        return url
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+         if k != "model"]
+    return p._replace(query=urllib.parse.urlencode(q + [("model", modele)])).geturl()
+
+
+def _slug(v) -> str:
+    """Un nom de modèle, ou "" : rien d'autre ne doit sortir d'ici."""
+    return v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,60}", v) else ""
+
+
+def modele_de_conversation(d) -> str:
+    """Le modèle du DERNIER message de l'assistant (resolved_model_slug, sinon
+    model_slug) d'une conversation du backend — liste `messages` ou `mapping`."""
+    if not isinstance(d, dict):
+        return ""
+    if isinstance(d.get("messages"), list):
+        messages = d["messages"]
+    else:
+        noeuds, messages, n = d.get("mapping"), [], d.get("current_node")
+        while isinstance(noeuds, dict) and isinstance(noeuds.get(n), dict) \
+                and len(messages) < len(noeuds):
+            messages.insert(0, noeuds[n].get("message"))
+            n = noeuds[n].get("parent")
+    for m in reversed(messages):
+        if not isinstance(m, dict) or (m.get("author") or {}).get("role") != "assistant":
+            continue
+        md = m.get("metadata") or {}
+        slug = _slug(md.get("resolved_model_slug")) or _slug(md.get("model_slug"))
+        if slug:
+            return slug
+    return ""
+
+
+def modele_de_requete(chemin: str, corps: str) -> str:
+    """Le `model` d'une requête d'ENVOI (backend-api[/f]/conversation), ou ""."""
+    if not re.fullmatch(r"/backend-api/(f/)?conversation", chemin):
+        return ""
+    try:
+        d = json.loads(corps or "")
+    except ValueError:
+        return ""
+    return _slug(d.get("model")) if isinstance(d, dict) else ""
+
+
+def _ecouter_envoi(page, res: dict) -> None:
+    def sur_requete(req) -> None:
+        try:
+            if req.method == "POST":
+                m = modele_de_requete(urllib.parse.urlparse(req.url).path, req.post_data)
+                if m:
+                    res["modele_demande"] = m
+        except Exception:  # noqa: BLE001 - un constat raté ne gêne pas l'échange
+            pass
+    page.on("request", sur_requete)
+
+
+def _constater_modele(page):
+    """Générateur : recharge la conversation finie et rend (StopIteration) le
+    modèle qui a répondu, ou "". Borné (~25 s d'attentes) ; ne lève jamais."""
+    trouve = re.search(r"/c/([A-Za-z0-9-]+)", page.url)
+    if not trouve:
+        return ""
+    lues: list = []
+
+    def sur_reponse(rep) -> None:
+        # GET backend-api/conversation(s)/<id> exactement : pas ses sous-adresses.
+        if re.fullmatch(r"/backend-api/conversations?/" + re.escape(trouve.group(1)),
+                        urllib.parse.urlparse(rep.url).path):
+            lues.append(rep)
+    try:
+        page.on("response", sur_reponse)
+        page.goto(page.url, wait_until="commit", timeout=10_000)
+        for _ in range(15):
+            yield 1
+            while lues:
+                rep = lues.pop(0)
+                try:
+                    vu = modele_de_conversation(json.loads(rep.body()))
+                except Exception:  # noqa: BLE001 - corps illisible : la suivante
+                    continue
+                if vu:
+                    return vu
+    except Exception as e:  # noqa: BLE001
+        print(f"[navigateur] modèle non constaté : {type(e).__name__}", file=sys.stderr)
+    return ""
+
+
+# --------------------------------------------------------------------------- #
 # 2.14.0 — PLUSIEURS CONVERSATIONS DU MÊME SERVICE EN MÊME TEMPS
 # --------------------------------------------------------------------------- #
 #
@@ -1145,6 +1253,8 @@ def _echange(page, service: str, t: dict, bloquees: list):
     ne doit pas pouvoir couper une boucle d'outils de ChatGPT."""
     sv = SERVICES[service]
     res, texte, cle, quand = t["res"], t["texte"], t["cle"], t["quand"]
+    if t.get("modele"):
+        _ecouter_envoi(page, res)
     page.goto(t["url"], wait_until="domcontentloaded", timeout=40_000)
     if not (yield from _attendre_selecteur(page, sv["composeur"], 25)):
         deconnecte = page.locator(sv["connexion"]).count() > 0
@@ -1248,10 +1358,15 @@ def _echange(page, service: str, t: dict, bloquees: list):
             # Une conversation « nouvelle » a maintenant son /c/<id> : cette
             # adresse est verrouillée et lisible elle aussi.
             res["url"] = d["url"] = page.url
-            with _NAV_GARDE:
-                _ALIAS[(service, _norm_adresse(page.url))] = cle
+            # Avec `modele`, la page peut seulement perdre son `?model=` : ce
+            # n'est pas encore l'adresse de CETTE conversation.
+            if not t.get("modele") or "/c/" in page.url:
+                with _NAV_GARDE:
+                    _ALIAS[(service, _norm_adresse(page.url))] = cle
         d = {"texte": d["texte"], "fini": False, "quand": quand,
              "conversation": cle, "url": d["url"], **borne}
+        if res.get("modele_demande"):
+            d["modele_demande"] = res["modele_demande"]
         _noter_derniere(service, cle, d)
         stable = stable + 1 if (rep and rep == precedent and not occupe) else 0
         if rep != precedent:
@@ -1264,8 +1379,14 @@ def _echange(page, service: str, t: dict, bloquees: list):
         if stable >= 2:
             res["fini"] = True
             res["url"] = page.url
-            _noter_derniere(service, cle, {**d, "fini": True, "url": page.url})
+            d = {**d, "fini": True, "url": page.url}
+            _noter_derniere(service, cle, d)
             break
+    if t.get("modele"):
+        vu = yield from _constater_modele(page)
+        if vu:
+            res["modele_vu"] = vu
+            _noter_derniere(service, cle, {**d, "modele_vu": vu})
     print(f"[navigateur] {service} {cle} : onglet fermé ("
           + ("réponse finie" if res.get("fini")
              else "plus de mouvement ou limite atteinte") + ")", file=sys.stderr)
@@ -1377,13 +1498,18 @@ def _lancer_proprietaire(service: str) -> threading.Thread:
     return fil
 
 
-def navigateur_dire(service: str, texte: str, conversation: str = "") -> tuple[int, dict]:
+def navigateur_dire(service: str, texte: str, conversation: str = "",
+                    modele: str = "") -> tuple[int, dict]:
     """(code HTTP, corps). 4xx = demande refusée ; 200 = la tentative a eu
     lieu : `ok` dit si la phrase est partie, `fini` si la réponse est complète
     (sinon /navigateur_lire la donnera plus tard). `conversation` du corps =
-    la poignée à rendre à /navigateur_lire."""
+    la poignée à rendre à /navigateur_lire. `modele` : voir 2.15.0 plus haut."""
     if service not in SERVICES:
         return 400, {"error": f"service inconnu (permis : {', '.join(SERVICES)})"}
+    permis = SERVICES[service].get("modeles", ())
+    if modele and modele not in permis:
+        return 400, {"error": f"modèle refusé pour {service} "
+                              f"(permis : {', '.join(permis) or 'aucun'})"}
     site = site_du_profil(service)
     if not site:
         return 412, {"error": f"aucune ligne pour {service} dans l'option sites"}
@@ -1399,7 +1525,8 @@ def navigateur_dire(service: str, texte: str, conversation: str = "") -> tuple[i
     cle = ("nouvelle-" + os.urandom(4).hex()
            if (conversation or "").strip() == "nouvelle" else _norm_adresse(url))
     res: dict = {"conversation": cle}
-    t = {"service": service, "texte": texte, "url": url, "res": res,
+    t = {"service": service, "texte": texte,
+         "url": adresse_avec_modele(url, modele), "modele": modele, "res": res,
          "termine": threading.Event(),
          "quand": datetime.datetime.now().isoformat(timespec="seconds")}
     with _NAV_GARDE:
@@ -1804,8 +1931,10 @@ class Handler(BaseHTTPRequestHandler):
         if chemin == "/navigateur_lire":
             code, corps = navigateur_lire(service, conversation)
         else:
+            modele = (qs.get("modele") or [""])[0]
             code, corps = navigateur_dire(service, (qs.get("texte") or [""])[0],
-                                          conversation)
+                                          conversation,
+                                          **({"modele": modele} if modele else {}))
         self._json(code, corps)
 
     def _route_render(self, qs: dict) -> None:
