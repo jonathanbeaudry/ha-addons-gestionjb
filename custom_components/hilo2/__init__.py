@@ -27,7 +27,7 @@ from homeassistant.const import (
     Platform,
     __short_version__ as current_version,
 )
-from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import (
     config_entry_oauth2_flow,
@@ -42,7 +42,7 @@ from pyhilo import API
 from pyhilo.device import HiloDevice
 from pyhilo.devices import Devices
 from pyhilo.event import Event
-from pyhilo.exceptions import HiloError
+from pyhilo.exceptions import HiloError, InvalidCredentialsError, RequestError
 from pyhilo.graphql import GraphQlHelper
 from pyhilo.signalr import SignalREvent, signalr_event_from_payload
 from pyhilo.util import from_utc_timestamp, time_diff
@@ -223,12 +223,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: HiloConfigEntry) -> bool
             state_yaml=hass.config.path("hilo2_state.yaml"),
         )
 
-    except (TimeoutError, client_exceptions.ClientConnectorError) as err:
-        LOG.debug("Timeout")
+    # Recent HA token refresh errors subclass both these and ClientResponseError,
+    # so they must be matched before the status-based mapping below.
+    except (ConfigEntryAuthFailed, ConfigEntryNotReady):
+        raise
+    except InvalidCredentialsError as err:
+        raise ConfigEntryAuthFailed from err
+    except client_exceptions.ClientResponseError as err:
+        # Older HA versions raise this directly when the token refresh is rejected.
+        if err.status in (400, 401):
+            raise ConfigEntryAuthFailed from err
         raise ConfigEntryNotReady from err
-
-    except Exception as err:
-        raise ConfigEntryAuthFailed(err) from err
+    except (RequestError, client_exceptions.ClientError, TimeoutError) as err:
+        raise ConfigEntryNotReady from err
 
     _async_standardize_config_entry(hass, entry)
     scan_interval = current_options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -388,10 +395,8 @@ async def async_migrate_entry(hass, config_entry: ConfigEntry):
     """Migrate old entry."""
     LOG.debug("Migrating from version %s", config_entry.version)
 
-    if config_entry.version > 1:
-        # This means the user has downgraded from a future version
-        return False
-
+    # Home Assistant already refuses a newer major version. A newer minor
+    # version stays compatible, so a downgrade keeps working.
     if config_entry.version == 1:
         config_entry.version = 2
         hass.config_entries.async_update_entry(
@@ -439,6 +444,7 @@ class Hilo:
         self.cost_sensors: dict = {}
         # This gets filled in by the sensor platform:
         self.challenge_sensor: HiloChallengeSensor | None = None
+        self.energy_meter_keys: list[str] = []
         # This will get filled in by async_init:
         self.coordinator: HiloCoordinator | None = None
         self.unknown_tracker_device: HiloDevice | None = None
@@ -462,10 +468,17 @@ class Hilo:
         if self._api.log_traces:
             LOG.debug("Heartbeat: %s", time_diff(heartbeat_time, event.timestamp))
 
-    def register_signalr_listener(self, listener):
-        """Register a listener for SignalR events."""
+    @callback
+    def register_signalr_listener(self, listener: object) -> CALLBACK_TYPE:
+        """Register a listener for SignalR events and return its remover."""
         LOG.debug("Registering SignalR listener: %s", listener.__class__.__name__)
         self._signalr_listeners.append(listener)
+
+        @callback
+        def _remove_listener() -> None:
+            self._signalr_listeners.remove(listener)
+
+        return _remove_listener
 
     async def _handle_signalr_message(self, event):
         """Process SignalR messages and notify listeners."""
@@ -1172,10 +1185,10 @@ class Hilo:
             self.high_times,
         )
 
-        # ic-dev21 : make sure the select for all meters still work by moving this here
-        for state in self._hass.states.async_all():
-            entity = state.entity_id
-            self.set_tarif(entity, state.state, tarif)
+        for meter_key in self.energy_meter_keys:
+            if self.untarificated_devices and meter_key != HILO_ENERGY_TOTAL:
+                continue
+            self.set_tarif(f"select.{meter_key}", tarif)
 
     def handle_unknown_power(self):
         """Take care of the unknown source meter."""
@@ -1261,36 +1274,24 @@ class Hilo:
             self.set_state(entity, None, new_attrs=new_attrs, keep_state=True)
 
     @callback
-    def set_tarif(self, entity, current, new):
+    def set_tarif(self, entity_id: str, new: str) -> None:
         """Set the tarif on the select entity if needed."""
-        if self.untarificated_devices and entity != f"select.{HILO_ENERGY_TOTAL}":
+        if (current := self._hass.states.get(entity_id)) is None:
             return
-        if entity.startswith("select.hilo2_energy") and current != new:
-            LOG.debug(
-                "check_tarif: Changing tarif of %s from %s to %s", entity, current, new
+        if current.state == new:
+            return
+        LOG.debug(
+            "check_tarif: Changing tarif of %s from %s to %s",
+            entity_id,
+            current.state,
+            new,
+        )
+        data = {ATTR_OPTION: new, "entity_id": entity_id}
+        self._hass.async_create_task(
+            self._hass.services.async_call(
+                SELECT_DOMAIN, SERVICE_SELECT_OPTION, data, context=Context()
             )
-            context = Context()
-            data = {ATTR_OPTION: new, "entity_id": entity}
-            self._hass.async_create_task(
-                self._hass.services.async_call(
-                    SELECT_DOMAIN, SERVICE_SELECT_OPTION, data, context=context
-                )
-            )
-        if (
-            entity.startswith("select.")
-            and entity.endswith("_hilo2_energy")
-            and current != new
-        ):
-            LOG.debug(
-                "check_tarif: Changing tarif of %s from %s to %s", entity, current, new
-            )
-            context = Context()
-            data = {ATTR_OPTION: new, "entity_id": entity}
-            self._hass.async_create_task(
-                self._hass.services.async_call(
-                    SELECT_DOMAIN, SERVICE_SELECT_OPTION, data, context=context
-                )
-            )
+        )
 
     @callback
     def async_migrate_unique_id(

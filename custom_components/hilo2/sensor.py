@@ -173,6 +173,8 @@ async def async_setup_entry(
         energy_manager = await EnergyManager().init(hass, energy_meter_period)
         utility_manager = UtilityManager(hass, energy_meter_period, default_tariff_list)
 
+    hilo.energy_meter_keys = []
+
     def create_energy_entity(hilo: Hilo, device: HiloDevice) -> None:
         device._energy_entity = EnergySensor(hilo, device)
         new_entities.append(device._energy_entity)
@@ -189,6 +191,7 @@ async def async_setup_entry(
             tariff_list = validate_tariff_list(tariff_config)
         net_consumption = device.net_consumption
         utility_manager.add_meter(energy_entity, tariff_list, net_consumption)
+        hilo.energy_meter_keys.append(energy_entity)
 
     for d in hilo.devices.all:
         LOG.debug("Adding device %s", d)
@@ -773,7 +776,6 @@ class HiloRewardSensor(HiloEntity, RestoreEntity, SensorEntity):
         self._history = []
         self._events_to_poll = dict()
         self.async_update = Throttle(self.scan_interval)(self._async_update)
-        hilo.register_signalr_listener(self)
 
         # When we update the list of reward history, we can end up making
         # hundreds of calls to _save_history in a very short amount of time.
@@ -815,6 +817,7 @@ class HiloRewardSensor(HiloEntity, RestoreEntity, SensorEntity):
     async def async_added_to_hass(self):
         """Handle entity about to be added to hass event."""
         await super().async_added_to_hass()
+        self.async_on_remove(self._hilo.register_signalr_listener(self))
         last_state = await self.async_get_last_state()
         if last_state:
             self._last_update = dt_util.utcnow()
@@ -1029,7 +1032,6 @@ class HiloChallengeSensor(HiloEntity, SensorEntity):
         self.async_update = Throttle(timedelta(seconds=MIN_SCAN_INTERVAL))(
             self._async_update
         )
-        hilo.register_signalr_listener(self)
 
     async def handle_challenge_added(self, event_data):
         """Handle new challenge event."""
@@ -1223,6 +1225,7 @@ class HiloChallengeSensor(HiloEntity, SensorEntity):
     async def async_added_to_hass(self):
         """Handle entity about to be added to hass event."""
         await super().async_added_to_hass()
+        self.async_on_remove(self._hilo.register_signalr_listener(self))
 
         await self._hilo.subscribe_to_challengelist()
 
@@ -1399,6 +1402,16 @@ class HiloCostTotalSensor(HiloEntity, SensorEntity):
     def _update_callback(self):
         """Gateway value updates don't need to trigger a cost refresh."""
         return
+
+    @property
+    def last_reset(self) -> datetime:
+        """Return the start of the current cost cycle (midnight today).
+
+        The total restarts at midnight: the daily energy meters reset and
+        the prorated access fee starts over. Without last_reset, Home
+        Assistant reads that drop as a negative cost.
+        """
+        return dt_util.start_of_local_day()
 
     @property
     def tariff_config(self):
