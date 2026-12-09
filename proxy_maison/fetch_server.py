@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.19.4"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.20.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1480,7 +1480,8 @@ def _finir(service: str, t: dict, erreur: Exception | None = None) -> None:
         _CONVS.pop((service, t["cle"]), None)
         v = t.get("veille")
         if v is not None:                        # 2.18.0 : la veille se ferme
-            _VEILLES.pop((service, v["id"]), None)
+            if _VEILLES.get((service, v["id"])) is v:   # pas celle rouverte après
+                _VEILLES.pop((service, v["id"]), None)
     if v is not None:
         with v["cond"]:
             v["fermee"] = True
@@ -2271,9 +2272,15 @@ def evenements_neufs(v: dict, d: dict, quand: str) -> list:
     # « en cours » = une réponse est attendue ou s'écrit : on continue de relire.
     v["en_cours"] = not conversation_finie(d)
     if v.get("base") is None:
-        vus.update(t["id"] for t in sures)
-        v["base"] = v["annonce"] = len(sures)
-        return []
+        # 2.20.0 : une veille rouverte avec `depuis` N (après une fermeture à la
+        # demande) rend les tours > N écrits pendant qu'elle était fermée.
+        d0 = v.get("depuis_base", -1)
+        if d0 is None or d0 < 0:
+            vus.update(t["id"] for t in sures)
+            v["base"] = v["annonce"] = len(sures)
+            return []
+        vus.update(t["id"] for t in sures if t["seq"] <= d0)
+        v["base"] = v["annonce"] = min(d0, len(sures))
     neufs = []
     for t in sures:
         if t["id"] in vus:
@@ -2313,6 +2320,11 @@ def _veille(page, service: str, t: dict, bloquees: list):
     dernier_signal = 0.0
     while True:
         maintenant = time.monotonic()
+        if v.get("a_fermer"):
+            print(f"[veille] {ident} : fermée à la demande", file=sys.stderr)
+            v["erreur"] = "fermée à la demande"
+            t["res"].update(ok=True, etape="fermee_a_la_demande")
+            return
         if maintenant - v["lue"] > VEILLE_ABANDON_S:
             print(f"[veille] {ident} : personne ne lit depuis {VEILLE_ABANDON_S} s — fermée",
                   file=sys.stderr)
@@ -2387,7 +2399,7 @@ def navigateur_veille(service: str, conversation: str, depuis: int = -1,
     attente = max(0, min(int(attente), VEILLE_ATTENTE_MAX))
     with _NAV_GARDE:
         v = _VEILLES.get((service, ident))
-        if v is None:
+        if v is None or v.get("a_fermer"):   # fermée à la demande : une neuve
             if len(_VEILLES) >= VEILLES_MAX:
                 return 409, {"error": f"déjà {len(_VEILLES)} veilles ouvertes (borne "
                                       f"{VEILLES_MAX})"}
@@ -2397,7 +2409,8 @@ def navigateur_veille(service: str, conversation: str, depuis: int = -1,
             v = {"id": ident, "url": url, "evts": [], "cond": threading.Condition(),
                  "base": None, "annonce": 0, "signaux": 0, "lectures": 0, "erreur": "",
                  "derniere_lecture": 0.0, "lue": time.monotonic(),
-                 "ouverte": datetime.datetime.now().isoformat(timespec="seconds")}
+                 "ouverte": datetime.datetime.now().isoformat(timespec="seconds"),
+                 "depuis_base": depuis}
             _VEILLES[(service, ident)] = v
             t = {"service": service, "genre": "veille", "veille": v,
                  "cle": "veille-" + ident, "texte": f"(veille) {ident}", "res": {},
@@ -2423,7 +2436,31 @@ def navigateur_veille(service: str, conversation: str, depuis: int = -1,
                  "veille": {"ouverte": v["ouverte"], "lectures": v["lectures"],
                             "signaux": v["signaux"], "erreur": v["erreur"],
                             "en_cours": bool(v.get("en_cours")),
-                            "fermee": bool(v.get("fermee"))}}
+                            "fermee": bool(v.get("fermee"))},
+                 "fermee_a_la_demande": bool(v.get("a_fermer")) and bool(v.get("fermee"))}
+
+
+def navigateur_veille_fermer(service: str, conversation: str = "") -> tuple[int, dict]:
+    """2.20.0 — FERMER une veille à la demande (Jonathan, 2026-12-09 : « fermer la
+    veille et rallumer quand fini »), pour qu'un /render sur le site retrouve le
+    profil. Sans `conversation` : toutes celles du service. L'onglet se ferme au
+    prochain tour du fil propriétaire (≤ 2 s), Chrome aussi s'il ne tient plus
+    rien ; chaque /navigateur_veille en attente rend `fermee_a_la_demande`."""
+    if service not in SERVICES:
+        return 400, {"error": f"service inconnu (permis : {', '.join(SERVICES)})"}
+    ident = ""
+    if (conversation or "").strip():
+        url, erreur = adresse_lecture(service, conversation)
+        if erreur:
+            return 400, {"error": erreur}
+        ident = id_conversation(url) or ""
+    with _NAV_GARDE:
+        visees = [v for (s, i), v in _VEILLES.items()
+                  if s == service and (not ident or i == ident)]
+        for v in visees:
+            v["a_fermer"] = True
+    return 200, {"ok": True, "service": service, "fermees": [v["id"] for v in visees],
+                 "dernier": {v["id"]: v["annonce"] for v in visees}}
 
 
 # --------------------------------------------------------------------------- #
@@ -2722,7 +2759,8 @@ class Handler(BaseHTTPRequestHandler):
                 "arch": platform.machine(),
                 "verbes": ["/fetch"] + (["/render", "/sites", "/navigateur_dire",
                                        "/navigateur_lire", "/navigateur_historique",
-                                       "/navigateur_veille", *VERBES_TEMOINS]
+                                       "/navigateur_veille", "/navigateur_veille_fermer",
+                                       *VERBES_TEMOINS]
                                       if CFG["render_enabled"] else [])
                           + ["/ha_etat", "/ha_journal", "/ha_redemarrer"],
                 # Les processus du conteneur : des zombies qui montent = des
@@ -2770,7 +2808,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/navigateur_dire", "/navigateur_lire",
-                           "/navigateur_historique", "/navigateur_veille"):
+                           "/navigateur_historique", "/navigateur_veille",
+                           "/navigateur_veille_fermer"):
             self._route_navigateur(parsed.path, qs)
             return
 
@@ -2877,6 +2916,8 @@ class Handler(BaseHTTPRequestHandler):
             code, corps = navigateur_historique(service, conversation,
                                                 depuis=entier("depuis"),
                                                 derniers=entier("derniers"))
+        elif chemin == "/navigateur_veille_fermer":
+            code, corps = navigateur_veille_fermer(service, conversation)
         elif chemin == "/navigateur_veille":
             def relatif(nom: str, defaut: int) -> int:
                 v = (qs.get(nom) or [""])[0]
