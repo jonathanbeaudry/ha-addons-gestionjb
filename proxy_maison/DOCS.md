@@ -106,6 +106,12 @@ deux particularités :
   choisir un autre modèle : la réponse rend `modele_demande` (ce que la page a
   envoyé) et `modele_vu` (ce qui a répondu), jamais le texte.
 
+- `/navigateur_historique` (2.16.0, ChatGPT) : LIT toute une conversation —
+  adresse du site ou identifiant seul — même si l'add-on ne l'a jamais vue, sans
+  rien y taper. Rend chaque tour (`n`, `role`, `texte`), le titre, `complet`
+  (faux = pas sûr d'avoir tout) et `reponse_en_cours`. `depuis` et `derniers`
+  bornent ce qui revient. Prend un onglet le temps de la lecture (≤ 70 s).
+
 `navigateur_garder_min` (120) borne le temps où la page reste ouverte pendant
 qu'un service travaille. Chaque phrase est notée dans
 `/data/navigateur_journal.jsonl`. Si une session expire, le VPS t'envoie un

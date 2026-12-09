@@ -57,9 +57,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.15.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.16.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -701,6 +702,10 @@ SERVICES = {
         # « arrêter », qui n'a plus de repère.
         "tour": "data-turn-key",
         "tour_fini": '[data-talvt-turn-state="complete"]',
+        # 2.16.0 — /navigateur_historique : les messages de l'utilisateur, pour
+        # le repli « lu dans la page » (la source d'abord lue est l'appel que la
+        # page fait elle-même, voir `tours_de_conversation`).
+        "utilisateur": '[data-message-author-role="user"]',
         "pret": "",
         "saisie": "",
         "connexion": '[data-testid="login-button"]',
@@ -1462,8 +1467,12 @@ def _proprietaire(service: str) -> None:
                             except Exception as e:  # noqa: BLE001
                                 _finir(service, t, e)
                                 continue
+                            # 2.16.0 : un travail est une phrase (`_echange`) ou
+                            # une LECTURE de toute la conversation (`_historique`).
+                            faire = _historique if t.get("genre") == "historique" \
+                                else _echange
                             actifs.append({"t": t, "page": page, "reveil": 0.0,
-                                           "gen": _echange(page, service, t, bloquees)})
+                                           "gen": faire(page, service, t, bloquees)})
                         for a in list(actifs):
                             if a["reveil"] > time.monotonic():
                                 continue
@@ -1496,6 +1505,26 @@ def _lancer_proprietaire(service: str) -> threading.Thread:
     fil = threading.Thread(target=_proprietaire, args=(service,), daemon=True)
     fil.start()
     return fil
+
+
+def _admettre(service: str, t: dict) -> tuple[int, dict] | None:
+    """Un onglet de plus pour ce travail ? Les bornes de 2.14.0 (onglets,
+    mémoire), UNE copie pour /navigateur_dire et /navigateur_historique : une
+    lecture prend un onglet comme une phrase. None = admis (le travail est mis
+    en file et le fil propriétaire lancé au besoin). À appeler sous _NAV_GARDE."""
+    if len(_CONVS) >= CONVERSATIONS_MAX:
+        return 409, {"error": f"{service} travaille encore : {len(_CONVS)} "
+                              f"conversations ouvertes, la borne est "
+                              f"{CONVERSATIONS_MAX} — réessayer quand une finit"}
+    libre = _memoire_dispo_mo()
+    if libre is not None and libre < MEMOIRE_MIN_MO:
+        return 503, {"error": f"mémoire basse : {libre} Mo libres, il en faut "
+                              f"{MEMOIRE_MIN_MO} pour ouvrir une conversation"}
+    _CONVS[(service, t["cle"])] = t
+    _FILES.setdefault(service, []).append(t)
+    if service not in _PROPRIOS:
+        _PROPRIOS[service] = _lancer_proprietaire(service)
+    return None
 
 
 def navigateur_dire(service: str, texte: str, conversation: str = "",
@@ -1536,18 +1565,9 @@ def navigateur_dire(service: str, texte: str, conversation: str = "",
             return 409, {"error": f"{service} travaille encore dans cette conversation "
                                   "(voir /navigateur_lire?conversation=…)",
                          "conversation": cle}
-        if len(_CONVS) >= CONVERSATIONS_MAX:
-            return 409, {"error": f"{service} travaille encore : {len(_CONVS)} "
-                                  f"conversations ouvertes, la borne est "
-                                  f"{CONVERSATIONS_MAX} — réessayer quand une finit"}
-        libre = _memoire_dispo_mo()
-        if libre is not None and libre < MEMOIRE_MIN_MO:
-            return 503, {"error": f"mémoire basse : {libre} Mo libres, il en faut "
-                                  f"{MEMOIRE_MIN_MO} pour ouvrir une conversation"}
-        _CONVS[(service, cle)] = t
-        _FILES.setdefault(service, []).append(t)
-        if service not in _PROPRIOS:
-            _PROPRIOS[service] = _lancer_proprietaire(service)
+        refus = _admettre(service, t)
+        if refus:
+            return refus
     # Sous les 100 s de Cloudflare. Pas fini à temps = on rend le partiel.
     t["termine"].wait(timeout=88)
     corps = dict(res)
@@ -1590,6 +1610,391 @@ def navigateur_lire(service: str, conversation: str = "") -> tuple[int, dict]:
         return 404, {"error": "conversation inconnue depuis le démarrage de l'add-on"}
     return 200, {"ok": True, "service": service, "en_cours": en_cours,
                  "conversations_en_cours": ouvertes, **d}
+
+
+# --------------------------------------------------------------------------- #
+# 2.16.0 — /navigateur_historique : LIRE TOUTE UNE CONVERSATION, sans y écrire
+# --------------------------------------------------------------------------- #
+#
+# Jonathan, 2026-12-08 : « c'est un défaut du relais, tu peux corriger pour voir
+# tout ? ». /navigateur_lire ne rend que la mémoire de l'add-on : la suite de la
+# DERNIÈRE réponse d'une conversation qu'IL a ouverte depuis son démarrage
+# (`_DERNIERE`), sinon 404. Ce verbe-ci ouvre n'importe quelle conversation du
+# site du service — la sienne, une d'un autre fil, une de Jonathan — et rend
+# TOUS ses tours, dans l'ordre, sans rien taper.
+#
+# Pourquoi /navigateur_lire reste tel quel (404 compris) : la boucle des lots
+# l'interroge chaque minute (`attendre_libre`) et lit son 404 comme « libre ».
+# Lui faire ouvrir un onglet transformerait une lecture de mémoire gratuite en un
+# chargement de page par minute dans le Chrome partagé, prendrait une des
+# CONVERSATIONS_MAX places et changerait un contrat dont la nuit dépend. Le
+# repli « conversation inconnue → je l'ouvre » vit donc chez l'appelant
+# (`navigateur_maison.py lire`), qui appelle CE verbe-ci.
+#
+# La lecture passe par le fil propriétaire du service, comme une phrase : le
+# profil Chrome ne s'ouvre qu'une fois, un /render sur chatgpt.com prendrait
+# son 409 pendant les lots. Elle prend un onglet (borne CONVERSATIONS_MAX) mais
+# AUCUN verrou de conversation : lire pendant qu'une phrase s'y écrit ne gêne
+# personne. Elle ne touche pas à `_DERNIERE` : ce n'est pas un échange.
+#
+# LA source : l'appel que la page fait elle-même pour s'afficher
+# (backend-api/conversation(s)/<id>, déjà lu par `_constater_modele` et par le
+# ménage des lots Boussole). Il porte les rôles et le texte exacts. On fait
+# défiler vers le haut pour que la page charge les tours plus anciens, jusqu'à
+# ce que l'appel dise « rien avant, rien après », ou que plus rien ne bouge, ou
+# la limite de temps. Repli, SEULEMENT si aucun appel n'a été capté : le texte
+# des tours de la page (`tours_de_html`). La réponse dit laquelle a servi
+# (`source`), et `complet: false` dès qu'on n'est pas sûr d'avoir tout.
+
+HISTORIQUE_S = 70             # lecture entière, page comprise : sous les 88 s du verbe
+HISTORIQUE_MAX = 1_000_000    # caractères rendus en tout ; au-delà, les PLUS VIEUX tombent, et c'est dit
+STABLE_TOURS = 3              # relevés identiques de suite = la page ne charge plus rien
+ID_CONVERSATION = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ROLES = {"user": "utilisateur", "assistant": "assistant"}
+
+
+def id_conversation(adresse: str) -> str:
+    """L'identifiant d'une adresse …/c/<id>, ou ""."""
+    m = re.search(r"/c/([A-Za-z0-9-]+)", urllib.parse.urlparse(adresse or "").path)
+    return m.group(1) if m else ""
+
+
+def adresse_lecture(service: str, conversation: str) -> tuple[str, str]:
+    """(adresse, erreur) de la conversation à LIRE. Comme `adresse_conversation`
+    (même site, même compte), plus l'identifiant nu (`6b0d…-…`) → /c/<id>.
+    « nouvelle » n'a rien à lire."""
+    conversation = (conversation or "").strip()
+    if conversation == "nouvelle" or conversation.startswith("nouvelle-"):
+        return "", ("une conversation neuve n'a rien à lire : donner son adresse "
+                    "(…/c/<id>) ou son identifiant")
+    if re.fullmatch(ID_CONVERSATION, conversation):
+        if not site_du_profil(service):
+            return "", f"aucune ligne pour {service} dans l'option sites"
+        return f"https://{SERVICES[service]['hotes'][0]}/c/{conversation}", ""
+    return adresse_conversation(service, conversation)
+
+
+def _texte_message(m: dict) -> str:
+    """Le texte VISIBLE d'un message du backend, ou "" (outil, réflexion,
+    message caché, contenu non textuel)."""
+    md = m.get("metadata") or {}
+    if md.get("is_visually_hidden_from_conversation"):
+        return ""
+    if m.get("recipient") not in (None, "all"):
+        return ""                                    # un appel d'outil
+    contenu = m.get("content") or {}
+    if contenu.get("content_type") not in ("text", "multimodal_text"):
+        return ""
+    morceaux = []
+    for p in contenu.get("parts") or []:
+        if isinstance(p, str):
+            morceaux.append(p)
+        elif isinstance(p, dict):
+            morceaux.append("[pièce jointe]")
+    return "".join(morceaux).strip()
+
+
+def _messages_de(d: dict) -> list:
+    """Les messages d'une réponse du backend, dans l'ordre : liste `messages`,
+    ou arbre `mapping` suivi depuis `current_node` (la branche affichée)."""
+    if isinstance(d.get("messages"), list):
+        return d["messages"]
+    noeuds, messages, n = d.get("mapping"), [], d.get("current_node")
+    while isinstance(noeuds, dict) and isinstance(noeuds.get(n), dict) \
+            and len(messages) < len(noeuds):
+        messages.insert(0, noeuds[n].get("message"))
+        n = noeuds[n].get("parent")
+    return messages
+
+
+def tours_de_conversation(corps: list) -> dict | None:
+    """Les réponses du backend captées pour UNE conversation (dans l'ordre de
+    capture) → {"tours": [{"role", "texte"}], "complet", "titre"} ; None si
+    aucune n'est lisible.
+
+    La 1re réponse = les derniers tours (chargement de la page) ; une réponse
+    suivante qui a encore une page APRÈS elle (`has_next_page`) a été chargée en
+    remontant : ses messages neufs passent DEVANT. Doublons écartés par `id`.
+    Messages consécutifs d'un même rôle = un tour (une réponse coupée par des
+    appels d'outils se lit d'un bloc). Complet = un arbre `mapping` (il porte
+    tout), ou une page sans rien avant ET une sans rien après."""
+    vus: dict = {}
+    ordre: list = []
+    titre, debut, fin, lu = "", False, False, False
+    for d in corps:
+        if not isinstance(d, dict):
+            continue
+        messages = [m for m in _messages_de(d) if isinstance(m, dict)]
+        if not messages and not isinstance(d.get("messages"), list):
+            continue
+        lu = True
+        titre = titre or str(d.get("title") or "")
+        info = d.get("page_info")
+        if "mapping" in d or not isinstance(info, dict):
+            debut = fin = True
+            avant = False
+        else:
+            debut = debut or info.get("has_previous_page") is False
+            fin = fin or info.get("has_next_page") is False
+            avant = bool(ordre) and info.get("has_next_page") is True
+        neufs = []
+        for m in messages:
+            cle = m.get("id") or json.dumps([m.get("author"), m.get("content")],
+                                            sort_keys=True, ensure_ascii=False)
+            if cle in vus:
+                vus[cle] = m                         # la version la plus récente
+                continue
+            vus[cle] = m
+            neufs.append(cle)
+        ordre = neufs + ordre if avant else ordre + neufs
+    if not lu:
+        return None
+    messages = [vus[c] for c in ordre]
+    if messages and all(isinstance(m.get("create_time"), (int, float)) for m in messages):
+        messages.sort(key=lambda m: m["create_time"])
+    tours: list = []
+    for m in messages:
+        role = ROLES.get((m.get("author") or {}).get("role"))
+        texte = _texte_message(m) if role else ""
+        if not texte:
+            continue
+        if tours and tours[-1]["role"] == role:
+            tours[-1]["texte"] += "\n\n" + texte
+        else:
+            tours.append({"role": role, "texte": texte})
+    return {"tours": tours, "complet": debut and fin, "titre": titre}
+
+
+def _attributs(selecteur: str) -> list:
+    """'[a="x"], [b="y"]' → [("a", "x"), ("b", "y")] : le repli lit les MÊMES
+    repères que `SERVICES`, sans les recopier sous une autre forme."""
+    return re.findall(r'\[([\w-]+)="([^"]*)"\]', selecteur or "")
+
+
+class _LecteurTours(HTMLParser):
+    """Le texte des tours d'une page : pour chaque élément qui porte l'attribut
+    de tour, ses blocs « utilisateur » puis « assistant », dans l'ordre."""
+    VIDES = {"br", "img", "input", "hr", "meta", "link", "source", "area",
+             "base", "col", "embed", "param", "track", "wbr"}
+    MUETS = {"script", "style", "svg", "button", "template", "noscript"}
+    BLOCS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "tr",
+             "blockquote", "ul", "ol", "table", "section", "article"}
+
+    def __init__(self, attr_tour: str, roles: dict):
+        super().__init__(convert_charrefs=True)
+        self.attr_tour, self.roles = attr_tour, roles
+        self.pile: list = []          # (balise, ouvre_tour, ouvre_role, muet)
+        self.tours: list = []          # [[(role, texte), …], …]
+        self.role, self.texte, self.muet = "", [], 0
+
+    def _role_de(self, attrs: dict) -> str:
+        for role, paires in self.roles.items():
+            if any(attrs.get(a) == v for a, v in paires):
+                return role
+        return ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in self.BLOCS and self.role:
+            self.texte.append("\n")
+        if tag == "br" and self.role:
+            self.texte.append("\n")
+        if tag in self.VIDES:
+            return
+        tour = self.attr_tour in a
+        if tour:
+            self.tours.append([])
+        role = "" if self.role or not self.tours else self._role_de(a)
+        if role:
+            self.role, self.texte = role, []
+        muet = tag in self.MUETS
+        self.muet += muet
+        self.pile.append((tag, tour, bool(role), muet))
+
+    def handle_endtag(self, tag):
+        if tag in self.VIDES or not any(b == tag for b, *_ in self.pile):
+            return
+        while self.pile:
+            b, _, role, muet = self.pile.pop()
+            self.muet -= muet
+            if role:
+                texte = re.sub(r"\n\s*\n+", "\n\n", "".join(self.texte)).strip()
+                if texte:
+                    self.tours[-1].append((self.role, texte))
+                self.role, self.texte = "", []
+            if self.role and b in self.BLOCS and b != "li":   # une liste reste serrée
+                self.texte.append("\n")
+            if b == tag:
+                break
+
+    def handle_data(self, data):
+        if self.role and not self.muet:
+            self.texte.append(data)
+
+
+def tours_de_html(html: str, sv: dict) -> list:
+    """REPLI : les tours lus dans le HTML de la page (quand aucun appel du
+    backend n'a été capté). [{"role", "texte"}] dans l'ordre de la page."""
+    roles = {"utilisateur": _attributs(sv.get("utilisateur", "")),
+             "assistant": _attributs(sv.get("reponses", ""))}
+    lecteur = _LecteurTours(sv["tour"], roles)
+    try:
+        lecteur.feed(html or "")
+        lecteur.close()
+        if lecteur.pile:                     # un bloc jamais fermé : on ferme tout
+            lecteur.handle_endtag(lecteur.pile[0][0])
+    except Exception as e:  # noqa: BLE001 - une page tordue rend ce qu'on a lu
+        print(f"[historique] page mal lue : {type(e).__name__}", file=sys.stderr)
+    return [{"role": r, "texte": x} for tour in lecteur.tours for r, x in tour]
+
+
+def choisir_tours(tours: list, depuis: int = 0, derniers: int = 0) -> dict:
+    """Numérote TOUS les tours (1, 2, …), puis ne garde que ceux après le
+    `depuis`-ième et, parmi eux, les `derniers` ; borne la taille à
+    HISTORIQUE_MAX en laissant tomber les plus vieux, en le disant."""
+    numerotes = [{"n": i, **t} for i, t in enumerate(tours, 1)]
+    gardes = [t for t in numerotes if t["n"] > max(0, depuis)]
+    if derniers > 0:
+        gardes = gardes[-derniers:]
+    sortie = {"total": len(numerotes), "tours": gardes}
+    taille = sum(len(t["texte"]) for t in gardes)
+    if taille > HISTORIQUE_MAX:
+        while gardes and taille > HISTORIQUE_MAX and len(gardes) > 1:
+            taille -= len(gardes.pop(0)["texte"])
+        sortie.update(tours=gardes, coupe=True,
+                      avertissement=f"historique coupé à {HISTORIQUE_MAX} caractères : "
+                                    f"tours {gardes[0]['n'] if gardes else '?'} et "
+                                    f"suivants seulement (donner --depuis pour la suite)")
+    return sortie
+
+
+def _remonter(page, sv: dict) -> None:
+    """Fait défiler la conversation vers le HAUT : la page charge alors ses
+    tours plus anciens. Rien n'est cliqué ni tapé."""
+    try:
+        page.locator(f'[{sv["tour"]}]').first.scroll_into_view_if_needed(timeout=2000)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        page.mouse.move(800, 400)
+        page.mouse.wheel(0, -30000)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _historique(page, service: str, t: dict, bloquees: list):
+    """Lit TOUTE la conversation `t["url"]` sur SON onglet. Générateur, comme
+    `_echange` ; ne tape rien, ne clique rien."""
+    sv = SERVICES[service]
+    res = t["res"]
+    lues: list = []
+
+    def sur_reponse(rep) -> None:
+        # GET backend-api/conversation(s)/<id> exactement (pas ses sous-adresses) ;
+        # le corps se lit plus bas, dans le générateur.
+        if re.fullmatch(r"/backend-api/conversations?/[A-Za-z0-9-]+",
+                        urllib.parse.urlparse(rep.url).path):
+            lues.append(rep)
+    page.on("response", sur_reponse)
+    page.goto(t["url"], wait_until="domcontentloaded", timeout=40_000)
+    if not (yield from _attendre_selecteur(page, sv["composeur"], 25)):
+        deconnecte = page.locator(sv["connexion"]).count() > 0
+        res.update(ok=False, etape="composeur", url=page.url,
+                   capture_jpeg=_capture(page),
+                   error=(f"pas connecté à {service} : recoller les "
+                          "témoins dans sa ligne de l'option sites")
+                   if deconnecte else
+                   "conversation introuvable ou page changée (zone de saisie absente)")
+        return
+    yield from _attendre_selecteur(page, f'[{sv["tour"]}]', 8)
+    ident = id_conversation(t["url"]) or id_conversation(page.url)
+    corps: list = []
+    api = None
+    avant, stable = None, 0
+    while True:
+        while lues:
+            rep = lues.pop(0)
+            if ident and urllib.parse.urlparse(rep.url).path.rstrip("/") \
+                    .rsplit("/", 1)[-1] != ident:
+                continue
+            try:
+                corps.append(json.loads(rep.body()))
+            except Exception:  # noqa: BLE001 - corps illisible : la suivante
+                continue
+        api = tours_de_conversation(corps)
+        if api and api["complet"]:
+            break
+        try:
+            n = page.locator(f'[{sv["tour"]}]').count()
+        except Exception:  # noqa: BLE001
+            n = -1
+        releve = (n, len(corps))
+        stable = stable + 1 if releve == avant else 0
+        avant = releve
+        if stable >= STABLE_TOURS or time.monotonic() >= t["limite"]:
+            break
+        _remonter(page, sv)
+        yield 1.5
+    # L'appel du backend fait foi. La page ne sert que s'il manque, ou s'il est
+    # resté incomplet alors que la page, elle, montre PLUS de tours (ChatGPT a
+    # chargé les anciens par un autre chemin) — et alors rien n'est « sûr ».
+    sur_page = [] if api and api["complet"] else tours_de_html(page.content(), sv)
+    if api and len(api["tours"]) >= len(sur_page):
+        source, tours, complet, titre = "api", api["tours"], api["complet"], api["titre"]
+    else:
+        source, tours = "page", sur_page
+        complet = not api and stable >= STABLE_TOURS and bool(tours)
+        titre = api["titre"] if api else ""
+    if not titre:
+        try:
+            titre = re.sub(r"\s*[-|–]\s*ChatGPT\s*$", "", page.title() or "").strip()
+        except Exception:  # noqa: BLE001
+            titre = ""
+    res.update(ok=True, etape="lu", service=service, url=page.url,
+               conversation=t["url"], id=ident or id_conversation(page.url),
+               titre=titre, source=source, complet=bool(complet),
+               reponse_en_cours=_occupe(page, sv), hotes_bloques=bloquees,
+               **choisir_tours(tours, t["depuis"], t["derniers"]))
+    print(f"[navigateur] {service} lecture {ident or page.url} : {len(tours)} tours "
+          f"({source}, {'complet' if complet else 'PAS sûr d’avoir tout'})",
+          file=sys.stderr)
+
+
+def navigateur_historique(service: str, conversation: str, depuis: int = 0,
+                          derniers: int = 0) -> tuple[int, dict]:
+    """(code HTTP, corps) : TOUS les tours de la conversation donnée (adresse du
+    site du service, ou identifiant nu), même si l'add-on ne l'a jamais vue.
+    `depuis` : seulement les tours après le n-ième ; `derniers` : les N derniers.
+    Rien n'est tapé."""
+    if service not in SERVICES:
+        return 400, {"error": f"service inconnu (permis : {', '.join(SERVICES)})"}
+    if not SERVICES[service]["tour"]:
+        return 400, {"error": f"historique : pas de repère de tours pour {service} "
+                              "(ChatGPT seulement)"}
+    if not site_du_profil(service):
+        return 412, {"error": f"aucune ligne pour {service} dans l'option sites"}
+    if not (conversation or "").strip():
+        return 400, {"error": "conversation manquante (adresse …/c/<id> ou identifiant)"}
+    url, erreur = adresse_lecture(service, conversation)
+    if erreur:
+        return 400, {"error": erreur}
+    cle = "lecture-" + os.urandom(4).hex()
+    res: dict = {"conversation": url}
+    t = {"service": service, "genre": "historique", "texte": f"(lecture) {url}",
+         "url": url, "res": res, "cle": cle, "termine": threading.Event(),
+         "depuis": max(0, depuis), "derniers": max(0, derniers),
+         "limite": time.monotonic() + HISTORIQUE_S,
+         "quand": datetime.datetime.now().isoformat(timespec="seconds")}
+    with _NAV_GARDE:
+        refus = _admettre(service, t)
+        if refus:
+            return refus
+    t["termine"].wait(timeout=88)
+    corps = dict(res)
+    if "ok" not in corps:
+        corps.update(ok=False, etape="attente",
+                     error="lecture toujours en cours après 88 s")
+    return 200, corps
 
 
 # --------------------------------------------------------------------------- #
@@ -1801,7 +2206,7 @@ class Handler(BaseHTTPRequestHandler):
                 # jetons longue durée). Dit aussi si Chromium est bien là.
                 "arch": platform.machine(),
                 "verbes": ["/fetch"] + (["/render", "/sites", "/navigateur_dire",
-                                       "/navigateur_lire"]
+                                       "/navigateur_lire", "/navigateur_historique"]
                                       if CFG["render_enabled"] else [])
                           + ["/ha_etat", "/ha_journal", "/ha_redemarrer"],
                 # Les processus du conteneur : des zombies qui montent = des
@@ -1847,7 +2252,8 @@ class Handler(BaseHTTPRequestHandler):
                  "dire": s["profil"] in SERVICES} for s in SITES]})
             return
 
-        if parsed.path in ("/navigateur_dire", "/navigateur_lire"):
+        if parsed.path in ("/navigateur_dire", "/navigateur_lire",
+                           "/navigateur_historique"):
             self._route_navigateur(parsed.path, qs)
             return
 
@@ -1930,6 +2336,13 @@ class Handler(BaseHTTPRequestHandler):
         conversation = (qs.get("conversation") or [""])[0]
         if chemin == "/navigateur_lire":
             code, corps = navigateur_lire(service, conversation)
+        elif chemin == "/navigateur_historique":
+            def entier(nom: str) -> int:
+                v = (qs.get(nom) or ["0"])[0]
+                return int(v) if v.isdigit() else 0
+            code, corps = navigateur_historique(service, conversation,
+                                                depuis=entier("depuis"),
+                                                derniers=entier("derniers"))
         else:
             modele = (qs.get("modele") or [""])[0]
             code, corps = navigateur_dire(service, (qs.get("texte") or [""])[0],
