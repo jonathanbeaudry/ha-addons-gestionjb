@@ -29,7 +29,6 @@ Morningstar (la production) continuent d'être servis.
 | `port` | 8099 | Port sur le réseau hôte (visé par l'add-on Cloudflared) |
 | `render_enabled` | `true` | Coupe-circuit de Chromium. `false` laisse `/fetch` debout. |
 | `render_timeout` | 45 | Secondes max pour rendre une page |
-| `export_temoins_code` | *(absent)* | 2.17.0 — code à usage unique (12 caractères au moins, 20 min) qui ouvre la copie de la session ChatGPT vers le serveur. **Le vider après.** |
 
 ## Sécurité — trois verrous, appliqués aux deux verbes
 
