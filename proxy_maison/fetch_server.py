@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.18.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.19.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1222,16 +1222,47 @@ def _norm_adresse(adresse: str) -> str:
     return f"https://{(p.hostname or '').lower()}{(p.path or '').rstrip('/') or '/'}"
 
 
+CGROUP_MEM = "/sys/fs/cgroup"   # cgroup v2 du conteneur
+
+
+def _memoire_cgroup_mo() -> int | None:
+    """Ce qui reste sous la LIMITE du conteneur (memory.max − memory.current, en
+    Mo) ; None sans limite (« max ») ou illisible. 🕳️ 2026-12-09 : dans le relais
+    local de srv1 (`--memory 2g`), /proc/meminfo montre la mémoire de l'HÔTE
+    (18 Go libres) — la garde ne se serait jamais déclenchée avant que le noyau
+    tue Chrome à 2 Go."""
+    try:
+        with open(os.path.join(CGROUP_MEM, "memory.max"), encoding="utf-8") as f:
+            brut = f.read().strip()
+        if brut == "max":
+            return None
+        with open(os.path.join(CGROUP_MEM, "memory.current"), encoding="utf-8") as f:
+            courant = int(f.read().strip())
+        # Le cache de fichiers inactif se récupère : ce n'est pas de la place prise.
+        with open(os.path.join(CGROUP_MEM, "memory.stat"), encoding="utf-8") as f:
+            for ligne in f:
+                if ligne.startswith("inactive_file "):
+                    courant -= int(ligne.split()[1])
+                    break
+        return max(0, int(brut) - courant) // (1024 * 1024)
+    except (OSError, ValueError):
+        return None
+
+
 def _memoire_dispo_mo() -> int | None:
-    """MemAvailable de la machine (en Mo) ; None si illisible."""
+    """La mémoire libre pour un onglet (en Mo) : la PLUS PETITE de MemAvailable de
+    la machine et de la marge sous la limite du conteneur. None si illisible."""
+    machine = None
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:
             for ligne in f:
                 if ligne.startswith("MemAvailable:"):
-                    return int(ligne.split()[1]) // 1024
+                    machine = int(ligne.split()[1]) // 1024
+                    break
     except (OSError, ValueError, IndexError):
         pass
-    return None
+    vus = [m for m in (machine, _memoire_cgroup_mo()) if m is not None]
+    return min(vus) if vus else None
 
 
 def _noter_derniere(service: str, cle: str, d: dict) -> None:
@@ -2111,31 +2142,116 @@ def conversation_finie(d: dict) -> bool:
             and m.get("end_turn") is not False)
 
 
+# 🕳️ 2.19.0 — UN TOUR DE JONATHAN MANQUÉ (2026-12-09, conversation 6b1958e4) :
+# Jonathan a écrit depuis une page restée en arrière ; son message s'est accroché
+# à une réponse PLUS ANCIENNE (une 2e branche de l'arbre `mapping`), et la branche
+# courante a basculé sur la sienne. La 2.18.0 numérotait les tours par RANG sur la
+# branche courante et annonçait « tout ce qui dépasse le dernier rang » : le
+# message de Jonathan, inséré sous ce rang, n'a jamais été rendu. Désormais :
+#   · un tour = son IDENTIFIANT (celui de son premier message visible) ;
+#   · on lit TOUTES les branches (chaque feuille de l'arbre), pas seulement la
+#     courante ;
+#   · `seq` = le rang du tour parmi TOUS les tours de TOUTES les branches, rangés
+#     par heure de création. Il ne dépend que de la conversation : deux veilles (un
+#     relais redémarré, l'autre relais) donnent le même `seq` au même tour. Un
+#     message écrit plus tard est créé plus tard : son `seq` est plus grand, même
+#     s'il s'accroche plus haut dans l'arbre. `depuis` et `dernier` comptent `seq` ;
+#     `n` reste le rang du tour sur sa branche ;
+#   · seule la branche COURANTE peut s'écrire : son dernier tour, tant qu'il n'est
+#     pas fini, RETIENT l'annonce de tout ce qui vient après lui (sinon un tour plus
+#     récent ferait passer `dernier` au-dessus de lui, et un appelant qui repart de
+#     `dernier` le sauterait).
+
+
+def _branche(noeuds: dict, feuille: str) -> list:
+    """Les messages de la racine à `feuille`, dans l'ordre."""
+    messages, n = [], feuille
+    while isinstance(noeuds.get(n), dict) and len(messages) < len(noeuds):
+        if isinstance(noeuds[n].get("message"), dict):
+            messages.insert(0, noeuds[n]["message"])
+        n = noeuds[n].get("parent")
+    return messages
+
+
+def tours_de_branche(messages: list, courante: bool = True) -> list:
+    """Les tours VISIBLES d'une branche : {"id", "role", "texte", "t", "n",
+    "fini", "question"}. Messages consécutifs d'un même rôle = un tour, identifié
+    par son PREMIER message visible (stable pendant que la réponse s'allonge).
+    Un tour est fini s'il est suivi d'un autre, si c'est une question, ou si la
+    branche l'est ; une branche qui n'est pas la courante ne s'écrit plus.
+    `question` (réponses seulement) = la fin du tour utilisateur d'avant."""
+    tours: list = []
+    for m in messages:
+        role = ROLES.get((m.get("author") or {}).get("role"))
+        texte = _texte_message(m) if role else ""
+        if not texte:
+            continue
+        if tours and tours[-1]["role"] == role:
+            tours[-1]["texte"] += "\n\n" + texte
+        else:
+            question = tours[-1]["texte"][-200:] if tours and role == "assistant" else ""
+            tours.append({"id": str(m.get("id") or ""), "role": role, "texte": texte,
+                          "t": m.get("create_time") or 0, "n": len(tours) + 1,
+                          "question": question})
+    finie = not courante or conversation_finie({"messages": messages})
+    for i, t in enumerate(tours):
+        t["fini"] = i < len(tours) - 1 or t["role"] == "utilisateur" or finie
+    return tours
+
+
+def tours_de_l_arbre(d: dict) -> list:
+    """TOUS les tours de la conversation, toutes branches, sans doublon, rangés par
+    heure de création, chacun avec `seq` (1, 2, …) et `courante` (sur la branche
+    affichée ?)."""
+    noeuds = d.get("mapping")
+    if not isinstance(noeuds, dict):
+        branches = [(True, [m for m in _messages_de(d) if isinstance(m, dict)])]
+    else:
+        courant = d.get("current_node")
+        feuilles = sorted(k for k, n in noeuds.items() if isinstance(n, dict)
+                          and not any(c in noeuds for c in n.get("children") or []))
+        branches = [(True, _branche(noeuds, courant))] + [
+            (False, _branche(noeuds, f)) for f in feuilles if f != courant]
+    tous: dict = {}
+    for courante, messages in branches:
+        for t in tours_de_branche(messages, courante):
+            if t["id"] not in tous:
+                tous[t["id"]] = {**t, "courante": courante}
+    rangs = sorted(tous.values(), key=lambda t: (t["t"], t["id"]))
+    for i, t in enumerate(rangs):
+        t["seq"] = i + 1
+    return rangs
+
+
 def evenements_neufs(v: dict, d: dict, quand: str) -> list:
-    """Les tours de `d` qui n'ont pas encore été annoncés → événements, et met
-    `v` à jour. La 1re lecture pose la BASE (rien d'annoncé : on veille ce qui
-    vient après). Un tour de l'assistant n'est annoncé que FINI ; ceux d'avant
-    lui le sont toujours."""
-    lu = tours_de_conversation([d])
-    if not lu:
-        return []
-    tours = lu["tours"]
-    if v.get("base") is None:
-        v["base"] = v["annonce"] = len(tours)
-        v["en_cours"] = not conversation_finie(d)
-        return []
-    fini = conversation_finie(d)
-    sures = len(tours) if fini else max(0, len(tours) - 1)
-    if tours and tours[-1]["role"] == "utilisateur":
-        sures = len(tours)                       # une question est entière
-    neufs = []
-    for i in range(v["annonce"], sures):
-        texte = tours[i]["texte"]
-        neufs.append({"n": i + 1, "role": tours[i]["role"], "debut": texte[:300],
-                      "texte": texte[:VEILLE_TEXTE_MAX], "quand": quand})
-    v["annonce"] = max(v["annonce"], sures)
+    """Les tours de `d` jamais annoncés → événements, et met `v` à jour. La 1re
+    lecture pose la BASE (rien d'annoncé : on veille ce qui vient après). Un tour
+    de l'assistant n'est annoncé que FINI, et rien ne passe devant lui. Chaque
+    événement : `seq`, `n`, `id`, `role`, `courante`, `debut`, `texte`, `quand`,
+    et pour une réponse `question_fin` (la fin de la question à laquelle elle
+    répond — l'appelant y lit une signature)."""
+    tours = tours_de_l_arbre(d)
+    retenue = min((t["seq"] for t in tours if not t["fini"]), default=len(tours) + 1)
+    sures = [t for t in tours if t["seq"] < retenue]
+    vus = v.setdefault("vus", set())
     # « en cours » = une réponse est attendue ou s'écrit : on continue de relire.
-    v["en_cours"] = not fini
+    v["en_cours"] = not conversation_finie(d)
+    if v.get("base") is None:
+        vus.update(t["id"] for t in sures)
+        v["base"] = v["annonce"] = len(sures)
+        return []
+    neufs = []
+    for t in sures:
+        if t["id"] in vus:
+            continue
+        vus.add(t["id"])
+        e = {"seq": t["seq"], "n": t["n"], "id": t["id"], "role": t["role"],
+             "courante": t["courante"], "debut": t["texte"][:300],
+             "texte": t["texte"][:VEILLE_TEXTE_MAX], "quand": quand}
+        if t["role"] == "assistant":
+            e["question_fin"] = t["question"]
+        neufs.append(e)
+    v["annonce"] = max([v["annonce"]] + [e["seq"] for e in neufs])
     return neufs
 
 
@@ -2196,7 +2312,7 @@ def _veille(page, service: str, t: dict, bloquees: list):
                     v["cond"].notify_all()
                 if neufs:
                     print(f"[veille] {ident} : {len(neufs)} tour(s) neuf(s), dernier "
-                          f"n°{neufs[-1]['n']} ({neufs[-1]['role']})", file=sys.stderr)
+                          f"seq {neufs[-1]['seq']} ({neufs[-1]['role']})", file=sys.stderr)
                 if not v.get("en_cours"):
                     plan = []                    # réponse finie : plus rien à relire
             else:
@@ -2253,7 +2369,7 @@ def navigateur_veille(service: str, conversation: str, depuis: int = -1,
         while True:
             if depuis < 0 and v["base"] is not None:
                 depuis = v["annonce"]            # « maintenant » : on attend après
-            neufs = [e for e in v["evts"] if depuis >= 0 and e["n"] > depuis]
+            neufs = [e for e in v["evts"] if depuis >= 0 and e["seq"] > depuis]
             reste = limite - time.monotonic()
             if neufs or reste <= 0 or v.get("fermee"):
                 break

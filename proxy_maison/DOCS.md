@@ -92,6 +92,13 @@ onglet de veille écoute le websocket de ChatGPT et ne relit la conversation que
 elle bouge ; la réponse arrive dès qu'un tour neuf est fini (attente ≤ 85 s, à
 redemander). Côté VPS : `navigateur_maison.py veille chatgpt --conversation … --depuis N`.
 
+2.19.0 : `N` compte `seq`, le rang d'un tour parmi TOUS les tours de TOUTES les
+branches, par heure de création (il ne dépend que de la conversation). Un message
+écrit depuis une page restée en retard s'accroche plus haut dans l'arbre : il a
+quand même un `seq` neuf et il est rendu (`courante: false` s'il n'est pas sur la
+branche affichée). `n` reste le rang sur la branche. Une réponse donne
+`question_fin`, la fin de la question à laquelle elle répond.
+
 ## ChatGPT, Grok et Muse : parler par la maison (`/navigateur_dire`)
 
 Le VPS envoie une phrase ; l'add-on la tape et rapporte la réponse. Le VPS
