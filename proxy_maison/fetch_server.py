@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.19.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.19.4"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1668,13 +1668,21 @@ def navigateur_lire(service: str, conversation: str = "") -> tuple[int, dict]:
     conversation = (conversation or "").strip()
     with _NAV_GARDE:
         ouvertes = sorted(c for (s, c) in _CONVS if s == service)
+        veilles = sum(1 for (s, _i) in _VEILLES if s == service)
         if not conversation:
             d = _DERNIERE.get(service)
             if not d:
                 return 404, {"error": "aucun échange en mémoire depuis le démarrage"}
+            # 🕳️ 2026-12-09 : `en_cours` valait « le Chrome du service est
+            # ouvert » — une VEILLE le tient ouvert des heures, donc le ménage de
+            # Boussole voyait « en cours » sans aucune phrase en route. En cours =
+            # une conversation travaille (phrase ou lecture), ou un /render tient
+            # le profil sans fil propriétaire. `veilles` dit à part qu'un /render
+            # sur ce site prendrait quand même son 409.
+            rendu = _verrou(service).locked() and service not in _PROPRIOS
             return 200, {"ok": True, "service": service,
-                         "en_cours": _verrou(service).locked(),
-                         "conversations_en_cours": ouvertes, **d}
+                         "en_cours": bool(ouvertes) or rendu,
+                         "conversations_en_cours": ouvertes, "veilles": veilles, **d}
         cle = conversation
         if (service, cle) not in _DERNIERE and (service, cle) not in _CONVS:
             norm = _norm_adresse(conversation)
