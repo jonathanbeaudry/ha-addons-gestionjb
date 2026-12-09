@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.19.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.19.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1301,6 +1301,18 @@ def _attendre_selecteur(page, selecteur: str, secondes: float):
         yield 0.5
 
 
+def _deconnecte(page, service: str) -> bool:
+    """LE juge de « la session est perdue » : le bouton de connexion est là, OU
+    la page a été renvoyée vers la connexion. 🕳️ 2026-12-09 : une session
+    révoquée renvoie sur https://chatgpt.com/auth/login?next=… , où le bouton
+    n'existe pas — l'historique disait « zone de saisie absente » et le relais
+    auto ne savait pas qu'il fallait passer à la maison."""
+    chemin = urllib.parse.urlparse(getattr(page, "url", "") or "")
+    if (chemin.path or "").startswith("/auth/") or (chemin.hostname or "").startswith("auth."):
+        return True
+    return page.locator(SERVICES[service]["connexion"]).count() > 0
+
+
 def _echange(page, service: str, t: dict, bloquees: list):
     """Une phrase dans UNE conversation, sur SON onglet. Générateur : chaque
     `yield` rend la main au propriétaire pour le nombre de secondes donné. Met
@@ -1313,7 +1325,7 @@ def _echange(page, service: str, t: dict, bloquees: list):
         _ecouter_envoi(page, res)
     page.goto(t["url"], wait_until="domcontentloaded", timeout=40_000)
     if not (yield from _attendre_selecteur(page, sv["composeur"], 25)):
-        deconnecte = page.locator(sv["connexion"]).count() > 0
+        deconnecte = _deconnecte(page, service)
         res.update(ok=False, etape="composeur", url=page.url,
                    capture_jpeg=_capture(page),
                    error=(f"pas connecté à {service} : recoller les "
@@ -1960,7 +1972,7 @@ def _historique(page, service: str, t: dict, bloquees: list):
     page.on("response", sur_reponse)
     page.goto(t["url"], wait_until="domcontentloaded", timeout=40_000)
     if not (yield from _attendre_selecteur(page, sv["composeur"], 25)):
-        deconnecte = page.locator(sv["connexion"]).count() > 0
+        deconnecte = _deconnecte(page, service)
         res.update(ok=False, etape="composeur", url=page.url,
                    capture_jpeg=_capture(page),
                    error=(f"pas connecté à {service} : recoller les "
@@ -2273,7 +2285,7 @@ def _veille(page, service: str, t: dict, bloquees: list):
     page.goto(f"https://{SERVICES[service]['hotes'][0]}/", wait_until="domcontentloaded",
               timeout=40_000)
     yield 5
-    if page.locator(SERVICES[service]["connexion"]).count() > 0:
+    if _deconnecte(page, service):
         raise RuntimeError(f"pas connecté à {service} : la veille ne peut rien lire")
     plan = [time.monotonic()]                    # la BASE, tout de suite
     dernier_signal = 0.0
@@ -2305,6 +2317,7 @@ def _veille(page, service: str, t: dict, bloquees: list):
             statut = r.get("status")
             if statut == 200 and isinstance(r.get("corps"), dict):
                 quand = datetime.datetime.now().isoformat(timespec="seconds")
+                v["refus"] = 0
                 with v["cond"]:
                     v["erreur"] = ""
                     neufs = evenements_neufs(v, r["corps"], quand)
@@ -2317,7 +2330,15 @@ def _veille(page, service: str, t: dict, bloquees: list):
                     plan = []                    # réponse finie : plus rien à relire
             else:
                 v["erreur"] = f"lecture {statut}" + (f" ({r['erreur']})" if r.get("erreur") else "")
-                if statut == 429:
+                # 401/403 deux fois de suite (le 1er a déjà vidé le jeton mis en
+                # cache) = la session est perdue : on ferme, le VPS passe ailleurs.
+                v["refus"] = v.get("refus", 0) + 1 if statut in (401, 403) else 0
+                if v["refus"] >= 2:
+                    raise RuntimeError(f"pas connecté à {service} : lecture {statut} "
+                                       "deux fois de suite")
+                if statut in (401, 403):
+                    plan = [time.monotonic() + 5]
+                elif statut == 429:
                     v["penalite"] = time.monotonic() + VEILLE_PENALITE_S
                     plan = [v["penalite"]]
                 elif not plan:
