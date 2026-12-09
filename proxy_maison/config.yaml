@@ -4,7 +4,7 @@
 # (Historique : c'était un add-on LOCAL copié à la main dans /addons/. Le dépôt
 # remplace le copier-coller dans nano par un bouton « Mettre à jour ».)
 name: Proxy maison (sortie résidentielle)
-version: "2.16.0"
+version: "2.17.0"
 slug: proxy_maison
 description: >-
   Va chercher des pages web avec l'IP résidentielle de la maison pour le VPS
@@ -85,3 +85,7 @@ schema:
       message: str?
   navigateur_garder_min: int(1,600)
   redemarrage_ha: bool?
+  # 2.17.0 — copie UNIQUE de la session ChatGPT vers le relais local de srv1 :
+  # un code (12 caractères au moins) posé ici ouvre /navigateur_temoins_exporter
+  # pendant 20 min, pour UN appel réussi. Le vider après. Retiré en 2.17.1.
+  export_temoins_code: password?

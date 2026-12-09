@@ -44,6 +44,7 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import hmac
 import http.cookiejar
 import ipaddress
 import json
@@ -60,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.16.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.17.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -183,9 +184,26 @@ def _charger_config() -> dict:
                 cfg["redemarrage_ha"] = bool(opts["redemarrage_ha"])
             if opts.get("navigateur_garder_min") is not None:
                 cfg["navigateur_garder_min"] = int(opts["navigateur_garder_min"])
+            # 2.17.0 — le relais LOCAL seulement (jamais dans config.yaml de
+            # l'add-on) : accepter qu'on pose des témoins dans son profil.
+            if "import_temoins" in opts:
+                cfg["import_temoins"] = bool(opts["import_temoins"])
         except (OSError, ValueError, json.JSONDecodeError) as e:
             print(f"[config] options.json illisible: {e}", file=sys.stderr)
 
+    # 2.17.0 — hors Home Assistant (le relais local de srv1), le jeton vit dans
+    # UN fichier 0600 du serveur, monté en lecture seule : le même que lit le
+    # client (`~/.config/ibkr/relais_local.json`, champ `token`). Une seule
+    # copie du jeton. Absent de l'add-on : rien ne change pour lui.
+    jeton_fichier = os.environ.get("PROXY_TOKEN_FILE", "")
+    if jeton_fichier and not cfg["token"]:
+        try:
+            with open(jeton_fichier, encoding="utf-8") as f:
+                cfg["token"] = str(json.load(f).get("token") or "")
+        except (OSError, ValueError, AttributeError) as e:
+            print(f"[config] fichier du jeton illisible ({type(e).__name__})",
+                  file=sys.stderr)
+    cfg.setdefault("import_temoins", False)
     return cfg
 
 
@@ -708,7 +726,9 @@ SERVICES = {
         "utilisateur": '[data-message-author-role="user"]',
         "pret": "",
         "saisie": "",
-        "connexion": '[data-testid="login-button"]',
+        # 2.17.0 : la page déconnectée de décembre 2026 n'a plus de data-testid
+        # (vu depuis le relais local : `data-login-button`).
+        "connexion": '[data-testid="login-button"], [data-login-button]',
         # 2.15.0 — les SEULS modèles qu'on peut demander (`modele`).
         "modeles": ("gpt-6-2-thinking",),
     },
@@ -1469,8 +1489,11 @@ def _proprietaire(service: str) -> None:
                                 continue
                             # 2.16.0 : un travail est une phrase (`_echange`) ou
                             # une LECTURE de toute la conversation (`_historique`).
-                            faire = _historique if t.get("genre") == "historique" \
-                                else _echange
+                            # 2.17.0 : ou les témoins du profil (export/import).
+                            faire = {"historique": _historique,
+                                     "temoins_exporter": _temoins_exporter,
+                                     "temoins_importer": _temoins_importer,
+                                     }.get(t.get("genre"), _echange)
                             actifs.append({"t": t, "page": page, "reveil": 0.0,
                                            "gen": faire(page, service, t, bloquees)})
                         for a in list(actifs):
@@ -1998,6 +2021,198 @@ def navigateur_historique(service: str, conversation: str, depuis: int = 0,
 
 
 # --------------------------------------------------------------------------- #
+# 2.17.0 — COPIER LA SESSION ChatGPT de la maison vers le relais local (srv1)
+# --------------------------------------------------------------------------- #
+#
+# Jonathan, 2026-12-09 : un deuxième relais, LOCAL au serveur, réservé à la
+# conversation à trois (le Chrome de la maison est partagé avec les lots de
+# Boussole), en reprenant la session ChatGPT déjà ouverte à la maison plutôt que
+# de se reconnecter.
+#
+# Deux verbes, deux maisons, le MÊME code :
+#   · /navigateur_temoins_exporter (la maison) : rend les témoins du profil
+#     ChatGPT — domaines chatgpt.com / openai.com SEULEMENT (le juge est
+#     `cookies_pour_playwright`, celui de l'option `sites`). Trois verrous :
+#       1. le jeton porteur, comme tout le reste ;
+#       2. un CODE posé à la main dans l'option `export_temoins_code` (≥ 12
+#          caractères), valable EXPORT_FENETRE_S après avoir été posé (date du
+#          fichier d'options, relue à chaque appel) ;
+#       3. UN usage : un code qui a servi est mort (empreinte notée sous /data),
+#          et EXPORT_ESSAIS_MAX mauvais codes ferment la porte jusqu'au
+#          redémarrage.
+#     Le code ne voyage QUE dans le corps d'un POST : une adresse finit dans
+#     les journaux (`log_message`).
+#   · /navigateur_temoins_importer (le relais local) : pose ces témoins dans
+#     son profil. Fermé sauf `import_temoins: true` dans ses options — que
+#     l'add-on n'a pas (absent de config.yaml).
+#
+# Les deux passent par le fil propriétaire du service : c'est LUI qui tient le
+# profil Chrome où vit la session (un second Chrome sur le même profil est
+# impossible). Ils prennent un onglet comme une lecture, aucun verrou de
+# conversation. Rien n'est journalisé que des NOMS de témoins et des nombres.
+#
+# Retrait prévu : 2.17.1 retire l'export une fois la copie faite.
+
+TEMOINS_SERVICES = ("chatgpt",)
+VERBES_TEMOINS = ("/navigateur_temoins_exporter", "/navigateur_temoins_importer")
+EXPORT_FENETRE_S = 20 * 60
+EXPORT_CODE_MIN = 12
+EXPORT_ESSAIS_MAX = 5
+EXPORT_FAIT = os.path.join(NAV_DIR, "export_temoins_fait.json")
+_EXPORT_GARDE = threading.Lock()   # un export à la fois : un code, un usage
+_EXPORT_RATES = [0]
+
+
+def _code_export() -> tuple[str, float]:
+    """(code, posé à) — relu dans le fichier d'options à CHAQUE appel : poser
+    ou retirer le code n'exige pas de relire toute la config. ("", 0) = absent."""
+    chemin = os.environ.get("OPTIONS_PATH", "/data/options.json")
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            code = str(json.load(f).get("export_temoins_code") or "").strip()
+        return code, os.path.getmtime(chemin)
+    except (OSError, ValueError, AttributeError):
+        return "", 0.0
+
+
+def _empreinte(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _codes_utilises() -> set:
+    try:
+        with open(EXPORT_FAIT, encoding="utf-8") as f:
+            return set(json.load(f).get("codes_sha", []))
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def _noter_code_utilise(code: str, n: int) -> None:
+    faits = sorted(_codes_utilises() | {_empreinte(code)})
+    with open(EXPORT_FAIT, "w", encoding="utf-8") as f:
+        json.dump({"codes_sha": faits, "dernier": datetime.datetime.now()
+                   .isoformat(timespec="seconds"), "temoins": n}, f)
+
+
+def juger_export(code_recu: str, maintenant: float | None = None) -> tuple[int, str]:
+    """(0, "") = l'export peut avoir lieu ; sinon (code HTTP, raison). LE juge
+    des verrous 2 et 3 — le verbe et les tests passent par lui seul."""
+    maintenant = time.time() if maintenant is None else maintenant
+    attendu, pose_a = _code_export()
+    if not attendu:
+        return 403, "export fermé (option export_temoins_code vide)"
+    if len(attendu) < EXPORT_CODE_MIN:
+        return 403, f"code de l'option trop court ({EXPORT_CODE_MIN} caractères au moins)"
+    if _EXPORT_RATES[0] >= EXPORT_ESSAIS_MAX:
+        return 429, "trop de mauvais codes : porte fermée jusqu'au redémarrage"
+    if _empreinte(attendu) in _codes_utilises():
+        return 403, "ce code a déjà servi : en poser un neuf"
+    if maintenant - pose_a > EXPORT_FENETRE_S:
+        return 403, (f"code expiré (posé il y a plus de {EXPORT_FENETRE_S // 60} min) : "
+                     "le reposer")
+    if not hmac.compare_digest(code_recu.encode("utf-8"), attendu.encode("utf-8")):
+        _EXPORT_RATES[0] += 1
+        return 403, "mauvais code"
+    return 0, ""
+
+
+def noms_des_temoins(temoins: list) -> list:
+    """Ce qu'on a le droit de MONTRER d'une liste de témoins : leurs noms."""
+    return sorted({str(c.get("name", "")) for c in temoins if isinstance(c, dict)})
+
+
+def temoin_cloudflare(nom: str) -> bool:
+    """Un témoin de Cloudflare (`cf_clearance`, `__cf_bm`, `_cfuvid`…) : lié à
+    l'IP et au navigateur qui l'a gagné. Copié ailleurs, il trahit la copie et
+    peut déclencher un défi ; le relais local gagne les siens lui-même."""
+    return (nom or "").lower().startswith(("cf_", "__cf", "_cf"))
+
+
+def _temoins_exporter(page, service: str, t: dict, bloquees: list):
+    """Lit les témoins du profil, filtrés à ses domaines, SANS ceux de
+    Cloudflare. Générateur."""
+    yield 0
+    brut = json.dumps([c for c in page.context.cookies()
+                       if not temoin_cloudflare(c.get("name", ""))])
+    temoins = cookies_pour_playwright(brut, SERVICES[service]["domaines_cookies"])
+    t["res"].update(ok=True, etape="exporte", temoins=temoins,
+                    n=len(temoins), noms=noms_des_temoins(temoins))
+
+
+def _temoins_importer(page, service: str, t: dict, bloquees: list):
+    """Pose les témoins (déjà filtrés) dans le profil. Générateur."""
+    yield 0
+    try:
+        page.context.add_cookies(t["temoins"])
+    except Exception as e:  # noqa: BLE001 - le message de Playwright peut citer une valeur
+        raise RuntimeError(f"le navigateur a refusé les témoins ({type(e).__name__})") from None
+    t["res"].update(ok=True, etape="importe", n=len(t["temoins"]),
+                    noms=noms_des_temoins(t["temoins"]))
+
+
+def _travail_temoins(service: str, genre: str, extra: dict) -> tuple[int, dict]:
+    """Met un travail de témoins en file du fil propriétaire et attend."""
+    if service not in TEMOINS_SERVICES:
+        return 400, {"error": f"témoins : service permis = {', '.join(TEMOINS_SERVICES)}"}
+    if not site_du_profil(service):
+        return 412, {"error": f"aucune ligne pour {service} dans l'option sites"}
+    cle = genre + "-" + os.urandom(4).hex()
+    res: dict = {}
+    t = {"service": service, "genre": genre, "texte": f"({genre})", "res": res,
+         "cle": cle, "termine": threading.Event(),
+         "quand": datetime.datetime.now().isoformat(timespec="seconds"), **extra}
+    with _NAV_GARDE:
+        refus = _admettre(service, t)
+        if refus:
+            return refus
+    t["termine"].wait(timeout=88)
+    corps = dict(res)
+    if "ok" not in corps:
+        corps.update(ok=False, etape="attente", error="toujours en cours après 88 s")
+    return 200, corps
+
+
+def navigateur_temoins_exporter(service: str, code: str) -> tuple[int, dict]:
+    """(code HTTP, corps). 200 + ok = `temoins` (format Playwright), `n`, `noms`."""
+    if not _EXPORT_GARDE.acquire(blocking=False):
+        return 409, {"error": "un export est déjà en cours"}
+    try:
+        refus, raison = juger_export(code or "")
+        if refus:
+            print(f"[temoins] export refusé : {raison}", file=sys.stderr)
+            return refus, {"error": raison}
+        http, corps = _travail_temoins(service, "temoins_exporter", {})
+        if http == 200 and corps.get("ok"):
+            _noter_code_utilise(code, corps["n"])   # = le code attendu (juger_export)
+            print(f"[temoins] export : {corps['n']} témoins ({', '.join(corps['noms'])}) "
+                  "— code désormais mort", file=sys.stderr)
+        return http, corps
+    finally:
+        _EXPORT_GARDE.release()
+
+
+def navigateur_temoins_importer(service: str, brut: str) -> tuple[int, dict]:
+    """(code HTTP, corps). `brut` = liste JSON de témoins (celle de l'export)."""
+    if not CFG.get("import_temoins"):
+        return 403, {"error": "import fermé (import_temoins absent des options)"}
+    if service not in TEMOINS_SERVICES:
+        return 400, {"error": f"témoins : service permis = {', '.join(TEMOINS_SERVICES)}"}
+    try:
+        temoins = [c for c in cookies_pour_playwright(brut or "",
+                                                      SERVICES[service]["domaines_cookies"])
+                   if not temoin_cloudflare(c["name"])]
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    if not temoins:
+        return 400, {"error": "aucun témoin de session (Cloudflare exclu)"}
+    http, corps = _travail_temoins(service, "temoins_importer", {"temoins": temoins})
+    if http == 200 and corps.get("ok"):
+        print(f"[temoins] import : {corps['n']} témoins ({', '.join(corps['noms'])})",
+              file=sys.stderr)
+    return http, corps
+
+
+# --------------------------------------------------------------------------- #
 # Serveur HTTP
 # --------------------------------------------------------------------------- #
 
@@ -2206,7 +2421,8 @@ class Handler(BaseHTTPRequestHandler):
                 # jetons longue durée). Dit aussi si Chromium est bien là.
                 "arch": platform.machine(),
                 "verbes": ["/fetch"] + (["/render", "/sites", "/navigateur_dire",
-                                       "/navigateur_lire", "/navigateur_historique"]
+                                       "/navigateur_lire", "/navigateur_historique",
+                                       *VERBES_TEMOINS]
                                       if CFG["render_enabled"] else [])
                           + ["/ha_etat", "/ha_journal", "/ha_redemarrer"],
                 # Les processus du conteneur : des zombies qui montent = des
@@ -2307,8 +2523,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/navigateur_dire":
-            self._json(405, {"error": "POST seulement pour /navigateur_dire"})
+        if parsed.path not in ("/navigateur_dire",) + VERBES_TEMOINS:
+            self._json(405, {"error": "POST seulement pour /navigateur_dire et les témoins"})
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -2320,8 +2536,28 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         corps = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"),
                                       keep_blank_values=True)
+        if parsed.path in VERBES_TEMOINS:
+            # Le code et les témoins : dans le CORPS seulement, jamais l'adresse
+            # (elle finit dans le journal, voir `log_message`).
+            self._route_temoins(parsed.path, corps)
+            return
         qs.update(corps)
         self._route_navigateur(parsed.path, qs)
+
+    def _route_temoins(self, chemin: str, corps: dict) -> None:
+        if not CFG["token"] or not hmac.compare_digest(
+                (self.headers.get("X-Proxy-Token") or "").encode(), CFG["token"].encode()):
+            self._json(401, {"error": "jeton invalide"})
+            return
+        if not CFG["render_enabled"]:
+            self._json(503, {"error": "navigateur désactivé (option render_enabled)"})
+            return
+        service = (corps.get("service") or ["chatgpt"])[0]
+        if chemin == "/navigateur_temoins_exporter":
+            code, rep = navigateur_temoins_exporter(service, (corps.get("code") or [""])[0])
+        else:
+            code, rep = navigateur_temoins_importer(service, (corps.get("temoins") or [""])[0])
+        self._json(code, rep)
 
     def _route_navigateur(self, chemin: str, qs: dict) -> None:
         # Seul le jeton porteur s'applique. La conversation est un paramètre
