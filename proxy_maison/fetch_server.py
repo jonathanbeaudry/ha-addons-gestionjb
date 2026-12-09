@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.17.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.18.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1431,6 +1431,14 @@ def _finir(service: str, t: dict, erreur: Exception | None = None) -> None:
                       "erreur": res.get("error", "")})
     with _NAV_GARDE:
         _CONVS.pop((service, t["cle"]), None)
+        v = t.get("veille")
+        if v is not None:                        # 2.18.0 : la veille se ferme
+            _VEILLES.pop((service, v["id"]), None)
+    if v is not None:
+        with v["cond"]:
+            v["fermee"] = True
+            v["erreur"] = v.get("erreur") or res.get("error", "")
+            v["cond"].notify_all()
     t["termine"].set()
 
 
@@ -1492,6 +1500,7 @@ def _proprietaire(service: str) -> None:
                             # 2.17.0 : ou les témoins du profil (export/import).
                             faire = {"historique": _historique,
                                      "temoins_importer": _temoins_importer,
+                                     "veille": _veille,
                                      }.get(t.get("genre"), _echange)
                             actifs.append({"t": t, "page": page, "reveil": 0.0,
                                            "gen": faire(page, service, t, bloquees)})
@@ -2020,6 +2029,245 @@ def navigateur_historique(service: str, conversation: str, depuis: int = 0,
 
 
 # --------------------------------------------------------------------------- #
+# 2.18.0 — /navigateur_veille : ÊTRE RÉVEILLÉ par un nouveau tour, SANS appeler
+# ChatGPT en boucle
+# --------------------------------------------------------------------------- #
+#
+# Jonathan, 2026-12-09 : « change ta veille, pourquoi tu fais pas une injection
+# JS, si nouveau message ça lance un py ? ». La veille d'avant appelait
+# /navigateur_historique toutes les 60-90 s : un chargement complet de la page
+# (~40 requêtes, dont la conversation, plus les remontées) chaque minute. Le
+# compte a fini par prendre des 429 « Too many requests » sur
+# backend-api/conversations — « une limite temporaire empêche le chargement de
+# ce clavardage ».
+#
+# MESURÉ le 2026-12-09 (relais local) : un onglet ouvert sur chatgpt.com garde
+# un websocket `ws.chatgpt.com/…/ws/user/…` qui POUSSE un `conversation-update`
+# quand une conversation du compte bouge, même écrite depuis un autre appareil.
+# Le DOM de l'onglet, lui, ne s'est pas mis à jour tout seul. D'où :
+#
+#   · UN onglet de veille par conversation, ouvert sur la page d'ACCUEIL (pas la
+#     conversation : aucun chargement de tours pour veiller), qui écoute ce
+#     websocket. Un message qui cite l'identifiant de la conversation = un SIGNAL.
+#   · Après un signal, l'onglet relit la conversation par UN appel, celui que la
+#     page fait elle-même (backend-api/conversation/<id>, script fixe ci-dessous,
+#     jamais fourni par le VPS), à +20, +40, +80, +160, +300 s, jusqu'à ce que la
+#     réponse soit finie. Sans aucun signal : une relecture de contrôle par
+#     VEILLE_CONTROLE_S. Un 429 : on attend VEILLE_PENALITE_S.
+#   · Chaque tour neuf ET fini devient un ÉVÉNEMENT {n, role, debut, texte, quand}.
+#     /navigateur_veille?depuis=N&attente=S répond dès qu'il en existe un après N
+#     (attente longue, bornée sous les 100 s de Cloudflare) : LIRE la veille ne
+#     touche jamais ChatGPT.
+#   · L'onglet de veille ne compte PAS dans CONVERSATIONS_MAX et ne prend aucun
+#     verrou de conversation : un `dire` dans la même conversation ouvre son
+#     propre onglet comme avant, et « travaille encore » n'y change rien (la
+#     veille ne tape jamais). Sa seule borne : VEILLES_MAX, et la mémoire.
+#   · Personne ne lit la veille depuis VEILLE_ABANDON_S : l'onglet se ferme.
+
+VEILLES_MAX = 2
+VEILLE_ATTENTE_MAX = 85
+VEILLE_RELECTURES_S = (20, 40, 80, 160, 300)
+VEILLE_CONTROLE_S = 1800
+VEILLE_PENALITE_S = 600
+VEILLE_ABANDON_S = 3600
+VEILLE_TEXTE_MAX = 20_000
+_VEILLES: dict = {}           # (service, id) -> état de la veille
+
+# Le SEUL script que la veille exécute dans la page : l'appel que ChatGPT fait
+# lui-même pour afficher une conversation. L'identifiant est vérifié
+# (ID_CONVERSATION) avant d'arriver ici ; le jeton de session ne sort jamais
+# de la page.
+_JS_LIRE_CONVERSATION = r"""
+async (id) => {
+  try {
+    const now = Date.now();
+    if (!window.__veilleJeton || now - window.__veilleJetonT > 600000) {
+      const s = await fetch('/api/auth/session', {credentials: 'include'});
+      if (!s.ok) return {status: s.status, corps: null};
+      window.__veilleJeton = (await s.json()).accessToken || '';
+      window.__veilleJetonT = now;
+    }
+    const r = await fetch('/backend-api/conversation/' + id, {credentials: 'include',
+      headers: {'Authorization': 'Bearer ' + window.__veilleJeton}});
+    if (r.status === 401) window.__veilleJeton = '';
+    return {status: r.status, corps: r.ok ? await r.json() : null};
+  } catch (e) {
+    return {status: 0, corps: null, erreur: String(e).slice(0, 200)};
+  }
+}
+"""
+
+
+def conversation_finie(d: dict) -> bool:
+    """La dernière réponse est-elle FINIE ? Le dernier message de la branche
+    affichée est de l'assistant, adressé à tous, statut fini, fin de tour."""
+    messages = [m for m in _messages_de(d) if isinstance(m, dict)]
+    if not messages:
+        return False
+    m = messages[-1]
+    return ((m.get("author") or {}).get("role") == "assistant"
+            and m.get("recipient") in (None, "all")
+            and m.get("status") in (None, "finished_successfully")
+            and m.get("end_turn") is not False)
+
+
+def evenements_neufs(v: dict, d: dict, quand: str) -> list:
+    """Les tours de `d` qui n'ont pas encore été annoncés → événements, et met
+    `v` à jour. La 1re lecture pose la BASE (rien d'annoncé : on veille ce qui
+    vient après). Un tour de l'assistant n'est annoncé que FINI ; ceux d'avant
+    lui le sont toujours."""
+    lu = tours_de_conversation([d])
+    if not lu:
+        return []
+    tours = lu["tours"]
+    if v.get("base") is None:
+        v["base"] = v["annonce"] = len(tours)
+        v["en_cours"] = not conversation_finie(d)
+        return []
+    fini = conversation_finie(d)
+    sures = len(tours) if fini else max(0, len(tours) - 1)
+    if tours and tours[-1]["role"] == "utilisateur":
+        sures = len(tours)                       # une question est entière
+    neufs = []
+    for i in range(v["annonce"], sures):
+        texte = tours[i]["texte"]
+        neufs.append({"n": i + 1, "role": tours[i]["role"], "debut": texte[:300],
+                      "texte": texte[:VEILLE_TEXTE_MAX], "quand": quand})
+    v["annonce"] = max(v["annonce"], sures)
+    # « en cours » = une réponse est attendue ou s'écrit : on continue de relire.
+    v["en_cours"] = not fini
+    return neufs
+
+
+def _veille(page, service: str, t: dict, bloquees: list):
+    """L'onglet de veille. Générateur : ne finit que par abandon ou erreur."""
+    v = t["veille"]
+    ident = v["id"]
+    signaux: list = []
+
+    def sur_ws(ws) -> None:
+        if "/ws/" not in ws.url:
+            return
+
+        def trame(f) -> None:
+            if isinstance(f, str) and ident in f:
+                signaux.append(time.monotonic())
+        ws.on("framereceived", trame)
+    page.on("websocket", sur_ws)
+    page.goto(f"https://{SERVICES[service]['hotes'][0]}/", wait_until="domcontentloaded",
+              timeout=40_000)
+    yield 5
+    if page.locator(SERVICES[service]["connexion"]).count() > 0:
+        raise RuntimeError(f"pas connecté à {service} : la veille ne peut rien lire")
+    plan = [time.monotonic()]                    # la BASE, tout de suite
+    dernier_signal = 0.0
+    while True:
+        maintenant = time.monotonic()
+        if maintenant - v["lue"] > VEILLE_ABANDON_S:
+            print(f"[veille] {ident} : personne ne lit depuis {VEILLE_ABANDON_S} s — fermée",
+                  file=sys.stderr)
+            t["res"].update(ok=True, etape="abandon")
+            return
+        if signaux:
+            v["signaux"] += len(signaux)
+            signaux.clear()
+            dernier_signal = maintenant
+            if maintenant >= v.get("penalite", 0):
+                plan = [maintenant + s for s in VEILLE_RELECTURES_S]
+        if not plan:
+            # Une réponse attendue après la série : toutes les 5 min, 30 min au
+            # plus après le dernier signal ; sinon, le contrôle lent.
+            if v.get("en_cours") and maintenant - dernier_signal < VEILLE_CONTROLE_S:
+                plan = [v["derniere_lecture"] + VEILLE_RELECTURES_S[-1]]
+            else:
+                plan = [v["derniere_lecture"] + VEILLE_CONTROLE_S]
+        if maintenant >= plan[0]:
+            plan.pop(0)
+            r = page.evaluate(_JS_LIRE_CONVERSATION, ident) or {}
+            v["lectures"] += 1
+            v["derniere_lecture"] = time.monotonic()
+            statut = r.get("status")
+            if statut == 200 and isinstance(r.get("corps"), dict):
+                quand = datetime.datetime.now().isoformat(timespec="seconds")
+                with v["cond"]:
+                    v["erreur"] = ""
+                    neufs = evenements_neufs(v, r["corps"], quand)
+                    v["evts"].extend(neufs)
+                    v["cond"].notify_all()
+                if neufs:
+                    print(f"[veille] {ident} : {len(neufs)} tour(s) neuf(s), dernier "
+                          f"n°{neufs[-1]['n']} ({neufs[-1]['role']})", file=sys.stderr)
+                if not v.get("en_cours"):
+                    plan = []                    # réponse finie : plus rien à relire
+            else:
+                v["erreur"] = f"lecture {statut}" + (f" ({r['erreur']})" if r.get("erreur") else "")
+                if statut == 429:
+                    v["penalite"] = time.monotonic() + VEILLE_PENALITE_S
+                    plan = [v["penalite"]]
+                elif not plan:
+                    plan = [time.monotonic() + VEILLE_RELECTURES_S[-1]]
+                print(f"[veille] {ident} : {v['erreur']}", file=sys.stderr)
+        yield 2
+
+
+def navigateur_veille(service: str, conversation: str, depuis: int = -1,
+                      attente: int = VEILLE_ATTENTE_MAX) -> tuple[int, dict]:
+    """(code HTTP, corps). Ouvre la veille de la conversation au besoin, puis
+    attend (au plus `attente` s) un événement après `depuis` (-1 = « à partir de
+    maintenant »). Ne touche pas ChatGPT : seul l'onglet de veille le fait."""
+    if service not in SERVICES or not SERVICES[service]["tour"]:
+        return 400, {"error": "veille : ChatGPT seulement"}
+    if not site_du_profil(service):
+        return 412, {"error": f"aucune ligne pour {service} dans l'option sites"}
+    url, erreur = adresse_lecture(service, conversation)
+    if erreur:
+        return 400, {"error": erreur}
+    ident = id_conversation(url)
+    if not re.fullmatch(ID_CONVERSATION, ident or ""):
+        return 400, {"error": "veille : une conversation existante (…/c/<id>) est exigée"}
+    attente = max(0, min(int(attente), VEILLE_ATTENTE_MAX))
+    with _NAV_GARDE:
+        v = _VEILLES.get((service, ident))
+        if v is None:
+            if len(_VEILLES) >= VEILLES_MAX:
+                return 409, {"error": f"déjà {len(_VEILLES)} veilles ouvertes (borne "
+                                      f"{VEILLES_MAX})"}
+            libre = _memoire_dispo_mo()
+            if libre is not None and libre < MEMOIRE_MIN_MO:
+                return 503, {"error": f"mémoire basse : {libre} Mo libres"}
+            v = {"id": ident, "url": url, "evts": [], "cond": threading.Condition(),
+                 "base": None, "annonce": 0, "signaux": 0, "lectures": 0, "erreur": "",
+                 "derniere_lecture": 0.0, "lue": time.monotonic(),
+                 "ouverte": datetime.datetime.now().isoformat(timespec="seconds")}
+            _VEILLES[(service, ident)] = v
+            t = {"service": service, "genre": "veille", "veille": v,
+                 "cle": "veille-" + ident, "texte": f"(veille) {ident}", "res": {},
+                 "termine": threading.Event(),
+                 "quand": v["ouverte"]}
+            _FILES.setdefault(service, []).append(t)
+            if service not in _PROPRIOS:
+                _PROPRIOS[service] = _lancer_proprietaire(service)
+        v["lue"] = time.monotonic()
+    limite = time.monotonic() + attente
+    with v["cond"]:
+        while True:
+            if depuis < 0 and v["base"] is not None:
+                depuis = v["annonce"]            # « maintenant » : on attend après
+            neufs = [e for e in v["evts"] if depuis >= 0 and e["n"] > depuis]
+            reste = limite - time.monotonic()
+            if neufs or reste <= 0 or v.get("fermee"):
+                break
+            v["cond"].wait(timeout=min(reste, 5))
+    return 200, {"ok": True, "service": service, "conversation": url, "id": ident,
+                 "evenements": neufs, "dernier": v["annonce"],
+                 "base_posee": v["base"] is not None,
+                 "veille": {"ouverte": v["ouverte"], "lectures": v["lectures"],
+                            "signaux": v["signaux"], "erreur": v["erreur"],
+                            "en_cours": bool(v.get("en_cours")),
+                            "fermee": bool(v.get("fermee"))}}
+
+
+# --------------------------------------------------------------------------- #
 # 2.17.0 — COPIER LA SESSION ChatGPT de la maison vers le relais local (srv1)
 # --------------------------------------------------------------------------- #
 #
@@ -2315,7 +2563,7 @@ class Handler(BaseHTTPRequestHandler):
                 "arch": platform.machine(),
                 "verbes": ["/fetch"] + (["/render", "/sites", "/navigateur_dire",
                                        "/navigateur_lire", "/navigateur_historique",
-                                       *VERBES_TEMOINS]
+                                       "/navigateur_veille", *VERBES_TEMOINS]
                                       if CFG["render_enabled"] else [])
                           + ["/ha_etat", "/ha_journal", "/ha_redemarrer"],
                 # Les processus du conteneur : des zombies qui montent = des
@@ -2326,6 +2574,7 @@ class Handler(BaseHTTPRequestHandler):
                 "navigateur": {"texte_max": TEXTE_MAX, "reponse_max": REPONSE_MAX,
                                "conversations_max": CONVERSATIONS_MAX,
                                "conversations_en_cours": len(_CONVS),
+                               "veilles": len(_VEILLES),
                                "memoire_min_mo": MEMOIRE_MIN_MO,
                                "memoire_dispo_mo": _memoire_dispo_mo()},
             })
@@ -2362,7 +2611,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/navigateur_dire", "/navigateur_lire",
-                           "/navigateur_historique"):
+                           "/navigateur_historique", "/navigateur_veille"):
             self._route_navigateur(parsed.path, qs)
             return
 
@@ -2469,6 +2718,13 @@ class Handler(BaseHTTPRequestHandler):
             code, corps = navigateur_historique(service, conversation,
                                                 depuis=entier("depuis"),
                                                 derniers=entier("derniers"))
+        elif chemin == "/navigateur_veille":
+            def relatif(nom: str, defaut: int) -> int:
+                v = (qs.get(nom) or [""])[0]
+                return int(v) if re.fullmatch(r"-?\d{1,6}", v) else defaut
+            code, corps = navigateur_veille(service, conversation,
+                                            depuis=relatif("depuis", -1),
+                                            attente=relatif("attente", VEILLE_ATTENTE_MAX))
         else:
             modele = (qs.get("modele") or [""])[0]
             code, corps = navigateur_dire(service, (qs.get("texte") or [""])[0],

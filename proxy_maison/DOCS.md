@@ -84,6 +84,14 @@ sites:
 Dès lors, `/render` sur une adresse du site s'ouvre connecté. Chaque rendu
 connecté laisse une ligne dans `/data/navigateur_journal.jsonl`.
 
+## Veiller une conversation ChatGPT (`/navigateur_veille`, 2.18.0)
+
+Au lieu de relire une conversation chaque minute, le VPS demande « réveille-moi au
+prochain tour » : `/navigateur_veille?service=chatgpt&conversation=…&depuis=N`. Un
+onglet de veille écoute le websocket de ChatGPT et ne relit la conversation que quand
+elle bouge ; la réponse arrive dès qu'un tour neuf est fini (attente ≤ 85 s, à
+redemander). Côté VPS : `navigateur_maison.py veille chatgpt --conversation … --depuis N`.
+
 ## ChatGPT, Grok et Muse : parler par la maison (`/navigateur_dire`)
 
 Le VPS envoie une phrase ; l'add-on la tape et rapporte la réponse. Le VPS
