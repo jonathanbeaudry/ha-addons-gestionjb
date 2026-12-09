@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.19.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.19.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -1301,6 +1301,10 @@ def _attendre_selecteur(page, selecteur: str, secondes: float):
         yield 0.5
 
 
+_LIMITE_TEMPORAIRE = re.compile(
+    r"limite temporaire|temporary limit|too many requests|trop de requ", re.I)
+
+
 def _deconnecte(page, service: str) -> bool:
     """LE juge de « la session est perdue » : le bouton de connexion est là, OU
     la page a été renvoyée vers la connexion. 🕳️ 2026-12-09 : une session
@@ -1973,11 +1977,21 @@ def _historique(page, service: str, t: dict, bloquees: list):
     page.goto(t["url"], wait_until="domcontentloaded", timeout=40_000)
     if not (yield from _attendre_selecteur(page, sv["composeur"], 25)):
         deconnecte = _deconnecte(page, service)
+        try:
+            texte = page.locator("body").inner_text(timeout=3000)
+        except Exception:  # noqa: BLE001 - la page seule ne doit pas faire planter
+            texte = ""
+        # « Une limite temporaire empêche le chargement de ce clavardage » =
+        # un 429 de ChatGPT affiché dans la page (vu au relais local, 2026-12-09) :
+        # le dire « 429 » pour que le VPS passe à l'autre relais.
+        limite = _LIMITE_TEMPORAIRE.search(texte or "")
         res.update(ok=False, etape="composeur", url=page.url,
                    capture_jpeg=_capture(page),
                    error=(f"pas connecté à {service} : recoller les "
                           "témoins dans sa ligne de l'option sites")
                    if deconnecte else
+                   f"429 : ChatGPT refuse de charger la conversation ({limite.group(0)})"
+                   if limite else
                    "conversation introuvable ou page changée (zone de saisie absente)")
         return
     yield from _attendre_selecteur(page, f'[{sv["tour"]}]', 8)
