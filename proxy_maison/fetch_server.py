@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -888,6 +888,10 @@ CONNEXIONS = {
         # Le lien « Ouvrir une session » visible = pas connecté. On le CLIQUE
         # (l'accès direct à /auth/… est refusé par l'anti-robot, 2026-12-13).
         "lien": "#signInLink, a[href*='/auth/familysearch/login']",
+        # Les SEULS témoins gardés d'un rendu à l'autre (liste BLANCHE). Tout
+        # le reste — dont les jetons anti-robot, quel que soit leur nom — est
+        # laissé au navigateur : les rejouer fait bloquer (2.20.1, puis 2.21.x).
+        "garder": ("fssessionid",),
     },
 }
 
@@ -908,7 +912,8 @@ def _restaurer_session(ctx, site: dict) -> int:
             temoins = json.load(fh)
     except (OSError, ValueError):
         return 0
-    temoins = [c for c in temoins if not ANTI_ROBOT.match(c.get("name", ""))]
+    garder = recette_connexion(site)["garder"]
+    temoins = [c for c in temoins if c.get("name") in garder]
     if temoins:
         ctx.add_cookies(temoins)
     return len(temoins)
@@ -918,7 +923,7 @@ def _garder_session(ctx, site: dict) -> None:
     doms = site["domaines"]
     garder = [c for c in ctx.cookies()
               if any((c.get("domain") or "").lstrip(".") == d or (c.get("domain") or "").lstrip(".").endswith("." + d) for d in doms)
-              and not ANTI_ROBOT.match(c.get("name", ""))]
+              and c.get("name") in recette_connexion(site)["garder"]]
     chemin = _fichier_session(site["profil"])
     tmp = chemin + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
