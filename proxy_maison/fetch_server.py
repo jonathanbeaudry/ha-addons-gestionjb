@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -608,6 +608,14 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
 
             rep = page.goto(url, wait_until="domcontentloaded", timeout=ms)
             statut = rep.status if rep else 0
+            if recette and recette["page"] not in page.url:
+                try:
+                    lien = page.locator(recette["lien"]).first
+                    lien.wait_for(state="visible", timeout=5000)
+                    lien.click(timeout=10000)
+                    page.wait_for_url(lambda u: recette["page"] in u, timeout=30000)
+                except Exception:  # noqa: BLE001 - pas de lien = déjà connecté
+                    pass
             if recette and recette["page"] in page.url:
                 connexion = _se_connecter(page, recette, site, ms)
                 if connexion == "faite" and recette["page"] not in url:
@@ -875,6 +883,9 @@ CONNEXIONS = {
         "identifiant": "#userName, input[name='userName']",
         "mot_de_passe": "#password, input[name='password']",
         "bouton": "#login, button[type='submit']",
+        # Le lien « Ouvrir une session » visible = pas connecté. On le CLIQUE
+        # (l'accès direct à /auth/… est refusé par l'anti-robot, 2026-12-13).
+        "lien": "a[href*='/auth/familysearch/login']",
     },
 }
 
