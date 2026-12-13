@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.20.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -557,7 +557,15 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
                     pass
 
             _garder_anti_ssrf(ctx, bloquees)
-            temoins_poses = _poser_temoins(ctx, site) if site else False
+            recette = recette_connexion(site)
+            if recette:
+                # Site à identifiant : sa seule source de session est la
+                # connexion faite ICI ; les témoins exportés ne sont pas posés.
+                _restaurer_session(ctx, site)
+                temoins_poses = False
+            else:
+                temoins_poses = _poser_temoins(ctx, site) if site else False
+            connexion = ""
             page = ctx.new_page()
             # playwright-stealth EN PLUS du socle maison (best-effort, jamais
             # fatal) — la 3ᵉ couche de « fait les 3 ». Pas pour patchright (même raison).
@@ -600,6 +608,11 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
 
             rep = page.goto(url, wait_until="domcontentloaded", timeout=ms)
             statut = rep.status if rep else 0
+            if recette and recette["page"] in page.url:
+                connexion = _se_connecter(page, recette, site, ms)
+                if connexion == "faite" and recette["page"] not in url:
+                    rep = page.goto(url, wait_until="domcontentloaded", timeout=ms)
+                    statut = rep.status if rep else 0
             if indetectable:
                 try:
                     page.wait_for_function(
@@ -649,6 +662,11 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
             if indetectable and documents:
                 statut = documents[-1]
             html = page.content()
+            if recette:
+                try:
+                    _garder_session(ctx, site)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[render] session non gardée : {e}", file=sys.stderr)
             purges = 0
             if site and statut == 403 and "Incapsula incident" in html:
                 try:
@@ -664,6 +682,7 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
                     "navigateur": mode_nav,
                     "site": site["profil"] if site else "",
                     "cookies_reinjectes": temoins_poses,
+                    "connexion": connexion,
                     # Remonté au VPS : une page amputée de ressources bloquées
                     # doit être explicable, jamais un mystère silencieux.
                     "hotes_bloques": bloquees}
@@ -837,11 +856,74 @@ def sites_configures(entrees: list) -> list[dict]:
         sites.append({"profil": profil, "url": url, "domaines": domaines,
                       "cookies": str(e.get("cookies") or "").strip(),
                       "clic": bool(e.get("clic")),
-                      "message": str(e.get("message") or "").strip()})
+                      "message": str(e.get("message") or "").strip(),
+                      "identifiant": str(e.get("identifiant") or "").strip(),
+                      "mot_de_passe": str(e.get("mot_de_passe") or "")})
     return sites
 
 
 SITES = sites_configures(CFG["sites"])
+
+
+# Connexion par la maison (2.21.0, FamilySearch) : le site lie la session à
+# l'appareil qui s'est connecté — des témoins copiés d'un téléphone n'y tiennent
+# pas. Le navigateur de la maison se connecte donc LUI-MÊME, et garde ses
+# propres témoins (Chrome efface ceux « de session » à la fermeture).
+CONNEXIONS = {
+    "familysearch.org": {
+        "page": "ident.familysearch.org",          # on y est renvoyé quand il faut se connecter
+        "identifiant": "#userName, input[name='userName']",
+        "mot_de_passe": "#password, input[name='password']",
+        "bouton": "#login, button[type='submit']",
+    },
+}
+
+
+def recette_connexion(site: dict | None) -> dict | None:
+    if not site or not site.get("identifiant") or not site.get("mot_de_passe"):
+        return None
+    return next((CONNEXIONS[d] for d in site["domaines"] if d in CONNEXIONS), None)
+
+
+def _fichier_session(profil: str) -> str:
+    return os.path.join(NAV_DIR, f"session_{profil}.json")
+
+
+def _restaurer_session(ctx, site: dict) -> int:
+    try:
+        with open(_fichier_session(site["profil"]), encoding="utf-8") as fh:
+            temoins = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    temoins = [c for c in temoins if not ANTI_ROBOT.match(c.get("name", ""))]
+    if temoins:
+        ctx.add_cookies(temoins)
+    return len(temoins)
+
+
+def _garder_session(ctx, site: dict) -> None:
+    doms = site["domaines"]
+    garder = [c for c in ctx.cookies()
+              if any((c.get("domain") or "").lstrip(".") == d or (c.get("domain") or "").lstrip(".").endswith("." + d) for d in doms)
+              and not ANTI_ROBOT.match(c.get("name", ""))]
+    chemin = _fichier_session(site["profil"])
+    tmp = chemin + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(garder, fh)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, chemin)
+
+
+def _se_connecter(page, recette: dict, site: dict, ms: int) -> str:
+    """Remplit le formulaire de connexion. Rend « faite » ou la raison de l'échec."""
+    try:
+        page.fill(recette["identifiant"], site["identifiant"], timeout=15000)
+        page.fill(recette["mot_de_passe"], site["mot_de_passe"], timeout=15000)
+        page.click(recette["bouton"], timeout=15000)
+        page.wait_for_url(lambda u: recette["page"] not in u, timeout=min(ms, 30000))
+        return "faite"
+    except Exception as e:  # noqa: BLE001 - l'échec est rendu au VPS, avec la page
+        return f"échouée ({type(e).__name__})"
 
 
 def site_pour(hote: str) -> dict | None:

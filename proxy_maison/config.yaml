@@ -4,7 +4,7 @@
 # (Historique : c'était un add-on LOCAL copié à la main dans /addons/. Le dépôt
 # remplace le copier-coller dans nano par un bouton « Mettre à jour ».)
 name: Proxy maison (sortie résidentielle)
-version: "2.20.3"
+version: "2.21.0"
 slug: proxy_maison
 description: >-
   Va chercher des pages web avec l'IP résidentielle de la maison pour le VPS
@@ -58,7 +58,10 @@ options:
   # cliquer dans la page (sinon il lit seulement). /render sur une adresse du
   # site s'ouvre alors connecté. Pour ChatGPT, Grok et Muse, `url` est aussi
   # la conversation où /navigateur_dire tape, et `message` ce qu'il tape quand
-  # le VPS n'envoie pas de texte.
+  # le VPS n'envoie pas de texte. `identifiant` + `mot_de_passe` (2.21.0, pour
+  # FamilySearch) : le navigateur de la maison se connecte LUI-MÊME quand le
+  # site le renvoie à sa page de connexion, et garde sa session ; les
+  # `cookies` de la ligne ne sont alors plus utilisés.
   sites:
     - url: "https://chatgpt.com/"
       clic: true
@@ -83,5 +86,7 @@ schema:
       cookies: password?
       clic: bool?
       message: str?
+      identifiant: str?
+      mot_de_passe: password?
   navigateur_garder_min: int(1,600)
   redemarrage_ha: bool?
