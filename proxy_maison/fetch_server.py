@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -566,6 +566,8 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
             else:
                 temoins_poses = _poser_temoins(ctx, site) if site else False
             connexion = ""
+            if site and not recette and any(d in CONNEXIONS for d in site["domaines"]):
+                connexion = "sans identifiant (options de l'add-on)"
             page = ctx.new_page()
             # playwright-stealth EN PLUS du socle maison (best-effort, jamais
             # fatal) — la 3ᵉ couche de « fait les 3 ». Pas pour patchright (même raison).
@@ -885,7 +887,7 @@ CONNEXIONS = {
         "bouton": "#login, button[type='submit']",
         # Le lien « Ouvrir une session » visible = pas connecté. On le CLIQUE
         # (l'accès direct à /auth/… est refusé par l'anti-robot, 2026-12-13).
-        "lien": "a[href*='/auth/familysearch/login']",
+        "lien": "#signInLink, a[href*='/auth/familysearch/login']",
     },
 }
 
