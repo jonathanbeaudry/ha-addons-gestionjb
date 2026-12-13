@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.20.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.20.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -973,9 +973,22 @@ def _poser_temoins(ctx, site: dict) -> bool:
     if not brut:
         return False
     empreinte = hashlib.sha256(brut.encode()).hexdigest()
+    temoins = cookies_pour_playwright(brut, site["domaines"])
     if empreinte == _etat_cookies(site["profil"]).get("cookies_sha"):
+        # Mêmes témoins qu'à la dernière pose : ne rien écraser (le profil a
+        # peut-être des versions plus fraîches, ex. ChatGPT), MAIS remettre
+        # ceux qui ont disparu. Un témoin « de session » (sans date
+        # d'expiration) est effacé par Chrome à la fermeture du profil : sans
+        # ce rattrapage, seul le 1er rendu était connecté (FamilySearch,
+        # 2026-12-13 : la 2e recherche repartait anonyme).
+        presents = {(c.get("name"), (c.get("domain") or "").lstrip("."))
+                    for c in ctx.cookies()}
+        manquants = [c for c in temoins
+                     if (c["name"], c["domain"].lstrip(".")) not in presents]
+        if manquants:
+            ctx.add_cookies(manquants)
         return False
-    ctx.add_cookies(cookies_pour_playwright(brut, site["domaines"]))
+    ctx.add_cookies(temoins)
     _noter_cookies(site["profil"], empreinte)
     return True
 
