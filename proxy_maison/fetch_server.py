@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.20.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.20.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -648,8 +648,16 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
 
             if indetectable and documents:
                 statut = documents[-1]
+            html = page.content()
+            purges = 0
+            if site and statut == 403 and "Incapsula incident" in html:
+                try:
+                    purges = _purger_anti_robot(ctx)
+                except Exception:  # noqa: BLE001 - la purge ne masque pas la page
+                    pass
             return {"ok": True, "status": statut, "url": page.url,
-                    "html": page.content()[:CFG["max_bytes"]],
+                    "html": html[:CFG["max_bytes"]],
+                    "anti_robot_purges": purges,
                     "captures": captees, "attente_ratee": attente_ratee,
                     # Quelle voie a servi (chrome-graphique / chromium-headless) :
                     # au VPS de savoir si l'humanisation a bien pris, sans deviner.
@@ -966,6 +974,25 @@ def _noter_cookies(profil: str, empreinte: str) -> None:
         print(f"[navigateur] état non écrit : {e}", file=sys.stderr)
 
 
+# Témoins d'anti-robot : propres à l'appareil et à l'IP qui les a gagnés.
+ANTI_ROBOT = re.compile(r"^(incap_ses_|nlbi_|visid_incap_|reese84$|__cf_bm$|"
+                        r"cf_clearance$|_abck$|bm_s|bm_sv$|bm_sz$|ak_bmsc$|"
+                        r"datadome$)")
+
+
+def _purger_anti_robot(ctx) -> int:
+    """Retire du profil les témoins anti-robot (après un blocage) : au rendu
+    suivant, le site en délivre des neufs à la maison. Rend le nombre retiré."""
+    tous = ctx.cookies()
+    garder = [c for c in tous if not ANTI_ROBOT.match(c.get("name", ""))]
+    if len(garder) == len(tous):
+        return 0
+    ctx.clear_cookies()
+    if garder:
+        ctx.add_cookies(garder)
+    return len(tous) - len(garder)
+
+
 def _poser_temoins(ctx, site: dict) -> bool:
     """Pose les témoins de la ligne dans son profil — seulement s'ils ont
     changé depuis la dernière pose. Vrai s'ils viennent d'être posés."""
@@ -981,14 +1008,19 @@ def _poser_temoins(ctx, site: dict) -> bool:
         # d'expiration) est effacé par Chrome à la fermeture du profil : sans
         # ce rattrapage, seul le 1er rendu était connecté (FamilySearch,
         # 2026-12-13 : la 2e recherche repartait anonyme).
+        # JAMAIS les jetons anti-robot (Incapsula, Cloudflare, Akamai…) : ils
+        # sont liés à l'appareil et à l'IP de Jonathan, les rejouer depuis la
+        # maison les fait passer pour volés → 403 « Incapsula incident »
+        # (2.20.1, FamilySearch). La maison gagne les siens.
         presents = {(c.get("name"), (c.get("domain") or "").lstrip("."))
                     for c in ctx.cookies()}
         manquants = [c for c in temoins
-                     if (c["name"], c["domain"].lstrip(".")) not in presents]
+                     if (c["name"], c["domain"].lstrip(".")) not in presents
+                     and not ANTI_ROBOT.match(c["name"])]
         if manquants:
             ctx.add_cookies(manquants)
         return False
-    ctx.add_cookies(temoins)
+    ctx.add_cookies([c for c in temoins if not ANTI_ROBOT.match(c["name"])])
     _noter_cookies(site["profil"], empreinte)
     return True
 
