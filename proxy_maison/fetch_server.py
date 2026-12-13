@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.20.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.20.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -993,6 +993,25 @@ def _purger_anti_robot(ctx) -> int:
     return len(tous) - len(garder)
 
 
+def _retirer_homonymes(ctx, temoins: list) -> int:
+    """Retire du profil un témoin qui porte le NOM d'un témoin de l'export
+    mais sur un AUTRE domaine (ex. le `fssessionid` anonyme que FamilySearch
+    pose sur www. pendant qu'on n'est pas connecté) : le navigateur enverrait
+    les deux et le site lirait l'anonyme. Même nom ET même domaine = une
+    version plus fraîche du témoin de Jonathan : on la garde."""
+    cles = {(c["name"], c["domain"].lstrip(".")) for c in temoins}
+    noms = {n for n, _ in cles}
+    tous = ctx.cookies()
+    garder = [c for c in tous if c.get("name") not in noms
+              or (c.get("name"), (c.get("domain") or "").lstrip(".")) in cles]
+    if len(garder) == len(tous):
+        return 0
+    ctx.clear_cookies()
+    if garder:
+        ctx.add_cookies(garder)
+    return len(tous) - len(garder)
+
+
 def _poser_temoins(ctx, site: dict) -> bool:
     """Pose les témoins de la ligne dans son profil — seulement s'ils ont
     changé depuis la dernière pose. Vrai s'ils viennent d'être posés."""
@@ -1012,6 +1031,8 @@ def _poser_temoins(ctx, site: dict) -> bool:
         # sont liés à l'appareil et à l'IP de Jonathan, les rejouer depuis la
         # maison les fait passer pour volés → 403 « Incapsula incident »
         # (2.20.1, FamilySearch). La maison gagne les siens.
+        _retirer_homonymes(ctx, [c for c in temoins
+                                 if not ANTI_ROBOT.match(c["name"])])
         presents = {(c.get("name"), (c.get("domain") or "").lstrip("."))
                     for c in ctx.cookies()}
         manquants = [c for c in temoins
@@ -1020,7 +1041,9 @@ def _poser_temoins(ctx, site: dict) -> bool:
         if manquants:
             ctx.add_cookies(manquants)
         return False
-    ctx.add_cookies([c for c in temoins if not ANTI_ROBOT.match(c["name"])])
+    neufs = [c for c in temoins if not ANTI_ROBOT.match(c["name"])]
+    _retirer_homonymes(ctx, neufs)
+    ctx.add_cookies(neufs)
     _noter_cookies(site["profil"], empreinte)
     return True
 
