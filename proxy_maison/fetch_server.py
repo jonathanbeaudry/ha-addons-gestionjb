@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.4"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -460,7 +460,9 @@ def _garder_anti_ssrf(ctx, bloquees: list) -> None:
 # SANS aucun camouflage ajouté (les scripts injectés et playwright-stealth sont eux-mêmes des traces), dans un profil
 # PERSISTANT (le témoin de Cloudflare survit d'un appel à l'autre), un rendu à la fois par profil.
 # TOUT LE RESTE (ChatGPT, Grok, Muse, Waze, Morningstar, Les Libraires) garde exactement le chemin d'avant.
-HOTES_INDETECTABLES = frozenset({"app.thestorygraph.com"})
+# 2.21.4 (Jonathan 2026-12-23 : « ok essai ») — registers.nli.ie (registres paroissiaux irlandais) : même
+# « Un instant… » sans fin, même avec des témoins importés.
+HOTES_INDETECTABLES = frozenset({"app.thestorygraph.com", "registers.nli.ie"})
 
 
 def _indetectable(url: str, site: dict | None) -> bool:
