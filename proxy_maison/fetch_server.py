@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.6"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.22.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -477,7 +477,10 @@ def _binaire(type_contenu: str) -> bool:
 def _indetectable(url: str, site: dict | None) -> bool:
     """Ce rendu passe-t-il par patchright ? Seulement un hôte de la liste, hors site connecté, avec un écran."""
     hote = (urllib.parse.urlparse(url).hostname or "").lower()
-    return hote in HOTES_INDETECTABLES and site is None and bool(os.environ.get("DISPLAY"))
+    # 2.22.0 : un site à identifiant (Findmypast) y passe aussi — la session vit alors dans le profil patchright
+    # persistant, connecté par la maison elle-même. Un site à témoins importés garde son chemin.
+    return (hote in HOTES_INDETECTABLES and (site is None or recette_connexion(site) is not None)
+            and bool(os.environ.get("DISPLAY")))
 
 
 def _ouvrir_indetectable(pw, profil: str):
@@ -495,7 +498,8 @@ def _render(url: str, referer: str = "", attendre: str = "",
     par le moteur d'avant, inchangé."""
     if not _indetectable(url, site):
         return _render_moteur(url, referer, attendre, selecteur, capture, clic, clic_n, profil, site)
-    nom = profil or re.sub(r"[^a-z0-9]+", "-", (urllib.parse.urlparse(url).hostname or "site").lower())[:32]
+    nom = profil or (site["profil"] if site else
+                     re.sub(r"[^a-z0-9]+", "-", (urllib.parse.urlparse(url).hostname or "site").lower())[:32])
     verrou = _verrou("patchright-" + nom)
     if not verrou.acquire(timeout=CFG["render_timeout"]):
         raise RuntimeError(f"profil patchright {nom} occupé depuis {CFG['render_timeout']} s")
@@ -907,6 +911,17 @@ CONNEXIONS = {
         # le reste — dont les jetons anti-robot, quel que soit leur nom — est
         # laissé au navigateur : les rejouer fait bloquer (2.20.1, puis 2.21.x).
         "garder": ("fssessionid",),
+    },
+    # 2.22.0 (Jonathan 2026-12-23) : index gratuit des registres catholiques irlandais. Rendu par patchright
+    # (HOTES_INDETECTABLES) : la session vit dans son profil persistant, rien à rejouer (« garder » vide).
+    # Le bouton exige « Log in » : sur l'écran d'INSCRIPTION (où la recherche renvoie), il échoue sans rien créer.
+    "findmypast.com": {
+        "page": "auth.findmypast.com",
+        "identifiant": "input[name='username']",
+        "mot_de_passe": "input[name='password']",
+        "bouton": "button[name='submit'][aria-label='Log in']",
+        "lien": "a[href*='/whodis/auth/login']",
+        "garder": (),
     },
 }
 
