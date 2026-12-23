@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.21.4"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.21.5"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -462,7 +462,14 @@ def _garder_anti_ssrf(ctx, bloquees: list) -> None:
 # TOUT LE RESTE (ChatGPT, Grok, Muse, Waze, Morningstar, Les Libraires) garde exactement le chemin d'avant.
 # 2.21.4 (Jonathan 2026-12-23 : « ok essai ») — registers.nli.ie (registres paroissiaux irlandais) : même
 # « Un instant… » sans fin, même avec des témoins importés.
-HOTES_INDETECTABLES = frozenset({"app.thestorygraph.com", "registers.nli.ie"})
+# 2.21.5 : iserver.nli.ie sert les images des registres de la NLI, derrière le même Cloudflare.
+HOTES_INDETECTABLES = frozenset({"app.thestorygraph.com", "registers.nli.ie", "iserver.nli.ie"})
+
+
+def _binaire(type_contenu: str) -> bool:
+    """Un corps qui ne se lit pas en texte : image, PDF, octets bruts."""
+    t = (type_contenu or "").split(";")[0].strip().lower()
+    return t.startswith(("image/", "audio/", "video/")) or t in ("application/pdf", "application/octet-stream")
 
 
 def _indetectable(url: str, site: dict | None) -> bool:
@@ -592,6 +599,10 @@ def _render_moteur(url: str, referer: str = "", attendre: str = "",
                         corps = rep.body()
                         entree["body"] = corps[:CFG["max_bytes"]].decode(
                             "utf-8", "replace")
+                        # 2.21.5 : une image décodée en UTF-8 est détruite. Pour un corps binaire, on ajoute
+                        # les octets EXACTS en base64 (registres de la NLI : les pages sont servies en JPEG).
+                        if _binaire(rep.headers.get("content-type", "")):
+                            entree["body_b64"] = base64.b64encode(corps[:CFG["max_bytes"]]).decode("ascii")
                     except Exception as e:  # noqa: BLE001 - corps illisible ≠ échec
                         entree["body_error"] = f"{type(e).__name__}: {e}"
                     captees.append(entree)
