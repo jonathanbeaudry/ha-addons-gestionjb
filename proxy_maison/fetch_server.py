@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.22.0"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.22.1"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -921,6 +921,7 @@ CONNEXIONS = {
         "mot_de_passe": "input[name='password']",
         "bouton": "button[name='submit'][aria-label='Log in']",
         "lien": "a[href*='/whodis/auth/login']",
+        "avant": "#onetrust-reject-all-handler",
         "garder": (),
     },
 }
@@ -964,14 +965,24 @@ def _garder_session(ctx, site: dict) -> None:
 
 def _se_connecter(page, recette: dict, site: dict, ms: int) -> str:
     """Remplit le formulaire de connexion. Rend « faite » ou la raison de l'échec."""
+    # 2.22.1 : un bandeau (témoins) peut couvrir le bouton → on le ferme d'abord, s'il est là.
+    if recette.get("avant"):
+        try:
+            page.locator(recette["avant"]).first.click(timeout=4000)
+        except Exception:  # noqa: BLE001 - pas de bandeau = rien à fermer
+            pass
+    etape = "remplir"
     try:
         page.fill(recette["identifiant"], site["identifiant"], timeout=15000)
         page.fill(recette["mot_de_passe"], site["mot_de_passe"], timeout=15000)
+        etape = "cliquer"
         page.click(recette["bouton"], timeout=15000)
+        etape = "attendre"
         page.wait_for_url(lambda u: recette["page"] not in u, timeout=min(ms, 30000))
         return "faite"
     except Exception as e:  # noqa: BLE001 - l'échec est rendu au VPS, avec la page
-        return f"échouée ({type(e).__name__})"
+        # L'étape dit où ça casse : « cliquer » = bouton caché/absent, « attendre » = refusé par le site.
+        return f"échouée à « {etape} » ({type(e).__name__})"
 
 
 def site_pour(hote: str) -> dict | None:
