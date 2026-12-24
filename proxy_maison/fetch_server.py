@@ -61,7 +61,7 @@ import urllib.request
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERVICE_VERSION = "2.22.2"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
+SERVICE_VERSION = "2.22.3"   # = `version` de config.yaml (tests/test_addon_maison_init.py l'exige)
 
 # UA « navigateur » pour /fetch (urllib, sites type Reddit/Morningstar) : qu'ils
 # servent une page normale, pas un blocage API. NON utilisé par /render depuis la
@@ -466,7 +466,10 @@ def _garder_anti_ssrf(ctx, bloquees: list) -> None:
 # 2.21.6 (Jonathan 2026-12-23 : « on va faire marcher findmypast ») : index gratuit des mêmes registres de la NLI.
 HOTES_INDETECTABLES = frozenset({"app.thestorygraph.com", "registers.nli.ie", "iserver.nli.ie",
                                  "search.findmypast.com", "www.findmypast.com",
-                                 "recherche-collection-search.bac-lac.gc.ca"})
+                                 "recherche-collection-search.bac-lac.gc.ca",
+                                 "genealogy.nationalarchives.ie", "www.askaboutireland.ie",
+                                 "catalogue.nli.ie", "sources.nli.ie",
+                                 "www.loc.gov", "chroniclingamerica.loc.gov", "digmichnews.cmich.edu"})
 
 
 def _binaire(type_contenu: str) -> bool:
